@@ -23,7 +23,9 @@ $cpps = Get-ChildItem -Path "$root\src" -Recurse -Filter *.cpp |
 $libCpps = $cpps | Where-Object { $_ -notmatch "^src\\app\\" }
 if (-not $cpps) { Write-Error "no .cpp under src"; exit 1 }
 
-$flagList = @("/nologo","/std:c++17","/W4","/WX","/EHsc","/permissive-","/utf-8","/I","src","/DAGENTSIM_HAS_GENOME=1","/DAGENTSIM_VERSION=$version")
+# Build the simulator and its tests with the same optimizations. Preserve
+# floating-point evaluation order for seeded replays and ledger checks.
+$flagList = @("/nologo","/std:c++17","/O2","/fp:precise","/MP4","/W4","/WX","/EHsc","/permissive-","/utf-8","/I","src","/DAGENTSIM_HAS_GENOME=1","/DAGENTSIM_VERSION=$version")
 $clArgs = $flagList -join " "
 Write-Host "flags: $clArgs"
 

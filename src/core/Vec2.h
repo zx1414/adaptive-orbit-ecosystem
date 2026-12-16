@@ -14,12 +14,12 @@ struct Vec2 {
 inline Vec2 wrap(Vec2 v, double w, double h) {
     Vec2 r = v;
     if (w > 0.0) {
-        r.x = std::fmod(v.x, w);
+        if (std::abs(v.x) >= w) r.x = std::fmod(v.x, w);
         if (r.x < 0.0) r.x += w;
         if (r.x >= w) r.x -= w; // 数值容错
     }
     if (h > 0.0) {
-        r.y = std::fmod(v.y, h);
+        if (std::abs(v.y) >= h) r.y = std::fmod(v.y, h);
         if (r.y < 0.0) r.y += h;
         if (r.y >= h) r.y -= h;
     }
@@ -32,26 +32,21 @@ inline Vec2 torusDelta(Vec2 a, Vec2 b, double w, double h) {
     d.x = b.x - a.x;
     d.y = b.y - a.y;
     if (w > 0.0) {
-        d.x = std::fmod(d.x, w);
+        // For positions already inside the world, fmod would return d unchanged.
+        if (std::abs(d.x) >= w) d.x = std::fmod(d.x, w);
         if (d.x > w * 0.5) d.x -= w;
         else if (d.x < -w * 0.5) d.x += w;
     }
     if (h > 0.0) {
-        d.y = std::fmod(d.y, h);
+        if (std::abs(d.y) >= h) d.y = std::fmod(d.y, h);
         if (d.y > h * 0.5) d.y -= h;
         else if (d.y < -h * 0.5) d.y += h;
     }
     return d;
 }
 
-// 【性能 2026-11-01】torusDelta 的快速版：前提是 **a 和 b 都已 wrap 在 [0,w) x [0,h)**。
-// 此时 d = b - a ∈ (-w, w)，最短缠绕位移只需一次比较 + 一次加减，不需要 fmod：
-//   d > w/2  -> d -= w
-//   d < -w/2 -> d += w
-// 与 torusDelta 在"输入已 wrap"前提下的结果**逐位相同**（fmod(x,w)==x 当 |x|<w）。
-// 为什么需要它：对核物理是 O(n²)，300 核 = 9 万次/核·tick 的环距计算；
-// 每次 torusDelta 走 2 次 fmod（库函数调用），实测 4000 tick 从 2s 涨到 23s。
-// 调用方保证：实体的 pos 在每帧开头都经过 env.wrap()（Simulation::step 的既有约定）。
+// 仅用于调用方保证两个位置都已卷回 [0,w) x [0,h) 的热循环。
+// 此时每一维都最多跨一条边界，可以省去检测多次卷绕的分支。
 inline Vec2 torusDeltaWrapped(Vec2 a, Vec2 b, double w, double h) {
     Vec2 d;
     d.x = b.x - a.x;

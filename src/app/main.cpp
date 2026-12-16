@@ -11,6 +11,8 @@
 #define WIN32_LEAN_AND_MEAN  // R8-A：防 windows.h 拖入 winsock.h 与下方 winsock2.h 冲突
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #pragma comment(lib, "shell32.lib")
@@ -99,6 +101,7 @@ void printHelp() {
     std::printf("  --mod ID                   ecology scenario from mods/<id>.txt\n");
     std::printf("  --extensions-dir PATH      override the directory containing mods/ and models/\n");
     std::printf("  --research                 step navigation actions through stdin/stdout\n");
+    std::printf("  --research-binary          exchange dense action and observation batches\n");
     std::printf("  --perceptron-seed S        perceptron policy init RNG seed\n");
     std::printf("  --perceptron-scale F       perceptron init weight/bias scale\n");
     std::printf("  --thermal-pref F           thermal policy preferred temperature\n");
@@ -1584,11 +1587,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "--research accepts external actions and cannot be combined with --serve, --stats, --trace or a built-in policy choice\n");
             return 2;
         }
-        return agentsim::app::runResearchEpisode(opts.config, opts.audit, std::cin, std::cout);
+        if (opts.researchBinary && (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+                                    _setmode(_fileno(stdout), _O_BINARY) == -1)) {
+            std::fprintf(stderr, "cannot open binary research stream\n");
+            return 4;
+        }
+        std::cin.tie(nullptr);
+        return agentsim::app::runResearchEpisode(opts.config, opts.audit, std::cin, std::cout,
+                                                opts.researchBinary);
     }
 
-    // 无参启动先寻找同版本的实时服务，再决定是否创建新世界。
-    if (argc == 1) {
+    // --serve 和端口已从 argc 中移除。只有默认启动才复用旧窗口，
+    // 显式开服时保留用户指定的端口。
+    if (!serve && argc == 1) {
         // 非阻塞探测覆盖服务可能使用的全部端口。
         {
             WSADATA wsa;

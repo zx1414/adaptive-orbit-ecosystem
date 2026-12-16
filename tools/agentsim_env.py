@@ -7,14 +7,21 @@ import math
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Generic, TypeVar
+
+_Frame = TypeVar("_Frame")
 
 
-class AgentSimEnv:
+class _ResearchProcess(Generic[_Frame]):
+    """Shared CLI launch and pipe lifetime. Closing stdin also cancels a pending step."""
+
+    _mode = "--research"
+
     def __init__(self, executable: str | Path, extensions_dir: str | Path | None = None):
         self.executable = Path(executable).resolve()
         self.extensions_dir = Path(extensions_dir).resolve() if extensions_dir else None
         self.process = None
-        self.frame = None
+        self.frame: _Frame | None = None
 
     def __enter__(self):
         return self
@@ -25,25 +32,43 @@ class AgentSimEnv:
     def reset(
         self, seed: int, scenario: str = "standard", *, ticks: int = 1000,
         nuclei: int = 12, cyano: int = 48, audit: bool = False,
-    ) -> dict:
+    ) -> _Frame:
         self.close()
         args = [
-            str(self.executable), "--research", "--seed", str(seed), "--mod", scenario,
+            str(self.executable), self._mode, "--seed", str(seed), "--mod", scenario,
             "--ticks", str(ticks), "--nuclei", str(nuclei), "--cyano-nodes", str(cyano),
         ]
         if self.extensions_dir:
             args.extend(("--extensions-dir", str(self.extensions_dir)))
         if audit:
             args.append("--audit")
-        self.process = subprocess.Popen(
-            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-        )
+        text = self._mode == "--research"
+        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=text, encoding="utf-8" if text else None)
         try:
             self.frame = self._read()
-        except Exception:
+        except BaseException:
             self.close()
             raise
         return self.frame
+
+    def _read(self) -> _Frame:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        self.frame = None
+        if process is None:
+            return
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+
+
+class AgentSimEnv(_ResearchProcess[dict]):
+    """JSON v1 client. No third-party Python packages required."""
 
     def step(self, actions: Mapping[str, Sequence[float]]) -> dict:
         """Submit (direction x, direction y, speed scale, boost) by observed ID."""
@@ -58,32 +83,11 @@ class AgentSimEnv:
             x, y, speed, boost = action
             if not (-1 <= x <= 1 and -1 <= y <= 1 and 0 <= speed <= 1 and 0 <= boost <= 1):
                 raise ValueError("Direction coordinates must be in [-1,1], speed and boost in [0,1].")
-            fields.extend((agent_id, *(format(value, ".17g") for value in action)))
-        self._send(" ".join(fields))
+            fields.extend((agent_id, *(repr(float(v)) for v in (x, y, speed, boost))))
+        self.process.stdin.write(" ".join(fields) + "\n")
+        self.process.stdin.flush()
         self.frame = self._read()
         return self.frame
-
-    def close(self) -> None:
-        process = self.process
-        self.frame = None
-        if process is None:
-            return
-        try:
-            if process.poll() is None:
-                try:
-                    self._send("close")
-                except BrokenPipeError:
-                    pass
-            process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-        finally:
-            self.process = None
-
-    def _send(self, command: str) -> None:
-        self.process.stdin.write(command + "\n")
-        self.process.stdin.flush()
 
     def _read(self) -> dict:
         line = self.process.stdout.readline()

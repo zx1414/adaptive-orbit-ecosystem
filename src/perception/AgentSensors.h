@@ -26,6 +26,7 @@
 #include "core/Vec2.h"
 #include "core/Config.h"
 #include "core/SensorTypes.h"
+#include "core/TorusGrid.h"
 #include "environment/AgentEnvironment.h"
 #include "environment/CyanoNode.h"
 #include "environment/TemperatureField.h"
@@ -140,6 +141,7 @@ SensorVector sense(const AgentEnvironment& env, Vec2 self, Vec2 vel, double spee
                    double energyRatio = 0.0,                        // s[21]
                    const TargetList& targets = TargetList{},        // s[22..23]
                    const std::vector<ScoutSample>& scouts = std::vector<ScoutSample>{},
-                   const EdibleFn& edibleOf = EdibleFn{});
+                   const EdibleFn& edibleOf = EdibleFn{},
+                   const TorusGrid* foodGrid = nullptr);
 
 } // namespace agentsim

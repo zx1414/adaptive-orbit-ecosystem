@@ -42,16 +42,29 @@ public static class AgentSimResources {
 }
 '@
 try {
-    foreach ($dir in 'frontend', 'mods', 'resourcepacks\classic_flat', 'tools', 'docs') {
+    foreach ($dir in 'frontend', 'mods', 'resourcepacks\classic_flat', 'tools', 'docs', 'learn\steps') {
         New-Item -ItemType Directory -Path (Join-Path $stage $dir) | Out-Null
     }
-    Copy-Item -LiteralPath $simExe, $launcherExe, 'LICENSE', 'VERSION' -Destination $stage
+    Copy-Item -LiteralPath $simExe, $launcherExe, 'LICENSE', 'VERSION', 'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md' -Destination $stage
     Copy-Item -LiteralPath 'frontend\agentsim.html' -Destination (Join-Path $stage 'frontend')
     $modFiles = @('mods\constant_light.txt', 'mods\rich_nutrients.txt', 'mods\nutrient_diffusion.txt')
     Copy-Item -LiteralPath $modFiles -Destination (Join-Path $stage 'mods')
     $packFiles = @('resourcepacks\classic_flat\pack.txt', 'resourcepacks\classic_flat\colors.txt')
     Copy-Item -LiteralPath $packFiles -Destination (Join-Path $stage 'resourcepacks\classic_flat')
-    Copy-Item -LiteralPath 'tools\agentsim_env.py', 'tools\train_navigation.py' -Destination (Join-Path $stage 'tools')
+    $researchTools = @('tools\agentsim_env.py', 'tools\train_navigation.py', 'tools\agentsim_batch.py',
+        'tools\benchmark_research.py', 'tools\train_torch.py')
+    Copy-Item -LiteralPath $researchTools -Destination (Join-Path $stage 'tools')
+    # Only ship the exercises and their public fixture, never the environment,
+    # personal notes, generated checkpoints or Python caches.
+    $lessons = @('README.md', '__main__.py', 'coach.py', 'checks.py', 'collect.py', 'foraging.csv',
+        'lab.py', 'my_scene.py', 'scenes.py', 'steps\_run.py', 'steps\01_rate.py', 'steps\02_select.py',
+        'steps\03_mse.py', 'steps\04_score.py', 'steps\05_sigmoid.py', 'steps\06_slope.py',
+        'steps\07_update.py', 'steps\08_fit.py', 'steps\09_batch.py', 'steps\10_train_step.py',
+        'steps\11_build_model.py')
+    foreach ($lesson in $lessons) {
+        $relative = Join-Path 'learn' $lesson
+        Copy-Item -LiteralPath $relative -Destination (Join-Path $stage $relative)
+    }
     $guides = @('docs\MODS.md', 'docs\RESOURCE-PACKS.md', 'docs\RESEARCH.md', 'docs\ARCHITECTURE.md')
     Copy-Item -LiteralPath $guides -Destination (Join-Path $stage 'docs')
 
@@ -59,11 +72,13 @@ try {
         "agentsim $version for Windows x64"
         ''
         'Extract every file into one writable folder, then open agentsimw.exe.'
+        'No Python installation is needed to play the game.'
         'The launcher opens the game in an independent Edge app profile.'
         'To open the game in a browser yourself, run agentsim.exe --serve 8080 --no-open'
         'and visit the loopback address printed by the server.'
         ''
-        'See docs/ for Mod, resource pack and Python research instructions.'
+        'Optional exercises: run python learn --play in this folder (Python 3.10+).'
+        'Read learn/README.md for the 11 lessons and docs/ for game extensions.'
         'https://github.com/zx1414/adaptive-orbit-ecosystem'
     ) | Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Encoding UTF8
 

@@ -6,6 +6,7 @@
 
 namespace agentsim::app {
 
-int runResearchEpisode(const SimConfig& config, bool audit, std::istream& in, std::ostream& out);
+int runResearchEpisode(const SimConfig& config, bool audit, std::istream& in, std::ostream& out,
+                       bool binary = false);
 
 } // namespace agentsim::app

@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../core/PCG32.h"
+#include "../core/TorusGrid.h"
 #include "../core/Types.h"
 #include "../core/Vec2.h"
 
@@ -186,6 +187,7 @@ struct GrazeRequest {
     EntityId nodeId = 0;
     double wantMaterial = 0.0;   // 想咬下的组织量（受摄食能力与实际储存余量限制）
     double efficiency = 1.0;     // 同化率（= conversionRate * cyanoDigestion），仅回传给调用方
+    std::size_t row = 0;         // Caller row, carried through the allocation sort.
 };
 
 struct GrazeGrant {
@@ -194,6 +196,7 @@ struct GrazeGrant {
     double material = 0.0;           // 实际咬下的组织量（从节点扣掉的量）
     double energyTransferred = 0.0;  // 随该组织一起从节点转移出的可用能量
     double efficiency = 1.0;
+    std::size_t row = 0;
 };
 
 class CyanoField {
@@ -271,6 +274,7 @@ public:
     // 规则 v2：全图存活节点的组织总量（物质账审计用；与能量账完全独立）。
     double totalMaterial() const;
     const CyanoParams& params() const { return params_; }
+    void setParams(const CyanoParams& params) { params_ = params; }
 
     // 连线能量再分配（S22 下半，v2.3.1 语义）：双向互选成边 + 高能向低能传输
     //（(hi-lo)*linkTransferRate，差 <= linkDeadband 跳过）。零和、确定性、
@@ -324,7 +328,13 @@ public:
     // 破坏"读档后逐位续跑"）。params_ 不在此恢复：它经 cfg/applyConfig 通道对齐。
     void restoreForSaveLoad(std::vector<CyanoNode> nodes, EntityId nextId,
                             long long frameCount);
-    private:
+private:
+    using Neighbor = std::pair<double, std::size_t>;
+    // Scratch space rebuilt from the current producers. Never serialized.
+    void buildNeighborhood(bool withLinks);
+    TorusGrid producerGrid_;
+    std::vector<std::vector<Neighbor>> picks_;
+
     CyanoParams params_{};
     std::vector<CyanoNode> nodes_;
     std::vector<DeadNode> pendingDeath_; // 规则 v2：本帧被吃空、待组合根取走的死亡节点

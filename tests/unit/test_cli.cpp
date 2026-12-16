@@ -31,6 +31,21 @@ bool runParse(const char* const* args, agentsim::CliOptions& out, std::string& e
 
 } // namespace
 
+TEST(cli_research_stream_selection_is_unambiguous) {
+    const char* const json[] = {"agentsim", "--research", nullptr};
+    const char* const binary[] = {"agentsim", "--research-binary", "--audit", nullptr};
+    const char* const both[] = {"agentsim", "--research", "--research-binary", nullptr};
+    const char* const reverse[] = {"agentsim", "--research-binary", "--research", nullptr};
+    agentsim::CliOptions text{}, batch{}, conflictA{}, conflictB{};
+    std::string err;
+    CHECK(runParse(json, text, err));
+    CHECK(text.research && !text.researchBinary);
+    CHECK(runParse(binary, batch, err));
+    CHECK(batch.research && batch.researchBinary && batch.audit);
+    CHECK(!runParse(both, conflictA, err));
+    CHECK(!runParse(reverse, conflictB, err));
+}
+
 // T22-1（R1-B）：--food / --regrow / --no-regrow 已删除——解析必须显式拒绝。
 TEST(cli_food_flags_removed_are_rejected) {
     static const char* const a1[] = {"agentsim", "--food", "128", nullptr};

@@ -144,6 +144,7 @@ std::vector<GrazeGrant> CyanoField::grazeBatch(
             g.nucleusId = req.nucleusId;
             g.nodeId = nodeId;
             g.efficiency = req.efficiency;
+            g.row = req.row;
             if (node && available > 0.0 && totalWant > 0.0) {
                 // 需求未超库存：全额满足；超出：按占比分配。
                 g.material = (totalWant <= available)
@@ -171,8 +172,10 @@ std::vector<GrazeGrant> CyanoField::grazeBatch(
             target.material -= takenTotal;
             if (target.material < 0.0) target.material = 0.0; // 浮点下限保护
             double energyAssigned = 0.0;
-            for (GrazeGrant& g : grants) {
-                if (g.nodeId != nodeId || !(g.material > 0.0)) continue;
+            // Each request appends exactly one grant in sorted order.
+            for (std::size_t i = begin; i < end; ++i) {
+                GrazeGrant& g = grants[i];
+                if (!(g.material > 0.0)) continue;
                 g.energyTransferred = energyTotal * (g.material / takenTotal);
                 energyAssigned += g.energyTransferred;
             }
@@ -208,6 +211,8 @@ void CyanoField::seed(int count, double worldW, double worldH, PCG32& rng) {
     worldH_ = worldH;
     frameCount_ = 0;  // R8/P2-2：重新播种即重置连线节流相位
     links_.clear();   // 新拓扑从零开始（首次 linkTransfer 前为空图）
+    shade_.clear();
+    pendingDeath_.clear();
     nodes_.clear();
     nodes_.reserve(static_cast<std::size_t>(count > 0 ? count : 0));
     if (count <= 0) return; // 空场：零 rng 消耗（与旧版一致）
@@ -510,178 +515,89 @@ CyanoStepReport CyanoField::step(double sunLevel, double worldW, double worldH,
     return report;
 }
 
-// ---- S22 下半：连线能量再分配（确定性、零和、零随机）----
-// 结构说明：两段式，全程不消耗任何随机数——
-//   (1) 候选：每个存活节点收集 linkRadius 环距内的全部存活节点，按
-//       （距离, 对方下标）升序排序后截取前 linkMaxNeighbors 个（不足则照收）。
-//   (2) 成边+结算：i 选 j 且 j 选 i（双向互选）才成边。因边必两端互选，
-//       任一节点度数 <= 自身候选数 <= linkMaxNeighbors（度数上限由构造保证，
-//       无需先到先得）。边按 (i<j) 有序对去重，每对只处理一次；
-//       能量差 > linkDeadband 时自高能端向低能端传输 (hi - lo) * linkTransferRate，
-//       差值 <= deadband 的对跳过（防抖）。
-//   R1-B：实际成交的边（两端节点 id 有序对）记入 links_（拓扑对外可见）。
-//   防抖跳过的边不计入（无能量成交）；每次调用先清空重建——links() 恒等于
-//   "最近一次结算的拓扑快照"。
-// 零和账本：每笔转移同时记 -amt/+amt；本函数不读写任何 rng。
+// 节点按原下标升序处理。每对只算一次环距，给两端同时登记候选。
+void CyanoField::buildNeighborhood(bool withLinks) {
+    const auto n = nodes_.size();
+    shade_.assign(n, 0.0);
+    const bool shade = params_.shadeK > 0.0 && params_.shadeRadius > 0.0 &&
+                       params_.shadeSigma > 0.0;
+    const double linkRadius = withLinks ? params_.linkRadius : 0.0;
+    const double radius = std::max(linkRadius, shade ? params_.shadeRadius : 0.0);
+    if (n < 2 || radius <= 0.0) return;
+
+    producerGrid_.reset(worldW_, worldH_, radius, n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (nodes_[i].isProducer()) producerGrid_.add(i, nodes_[i].pos);
+    }
+    if (withLinks) {
+        picks_.resize(n);
+        for (auto& list : picks_) list.clear();
+    }
+    // Keep at most the nearest K (distance, index) pairs, including for
+    // dense colonies. Pair ordering also resolves equal distances.
+    const auto cap = static_cast<std::size_t>(params_.linkMaxNeighbors);
+    auto offer = [&](std::size_t i, Neighbor candidate) {
+        auto& list = picks_[i];
+        if (list.size() == cap) {
+            if (candidate >= list.back()) return;
+            list.pop_back();
+        }
+        list.insert(std::lower_bound(list.begin(), list.end(), candidate), candidate);
+    };
+
+    const double twoSigma2 = 2.0 * params_.shadeSigma * params_.shadeSigma;
+    std::vector<std::pair<std::size_t, double>> contributions;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!nodes_[i].isProducer()) continue;
+        contributions.clear();
+        producerGrid_.nearby(nodes_[i].pos, radius, [&](std::size_t j) {
+            if (j <= i) return;
+            const double d = torusDistance(nodes_[i].pos, nodes_[j].pos, worldW_, worldH_);
+            if (withLinks && d <= linkRadius) {
+                offer(i, {d, j});
+                offer(j, {d, i});
+            }
+            if (shade && d < params_.shadeRadius) {
+                const double weight = std::exp(-(d * d) / twoSigma2);
+                shade_[j] += weight;
+                contributions.emplace_back(j, weight);
+            }
+        });
+        // For j, all contributions from i < j already arrive in index order.
+        // Sort only the later neighbors of i to preserve exact FP addition.
+        std::sort(contributions.begin(), contributions.end());
+        for (const auto& entry : contributions) shade_[i] += entry.second;
+    }
+}
+
 void CyanoField::linkTransfer() {
     linkMoved_ = 0.0;
     linkEdges_ = 0;
     links_.clear();
-    const std::size_t n = nodes_.size();
-    // ---- R3-A：遮蔽量缓存刷新（复用本函数的 O(n²) 邻居扫描，热路径零新增）----
-    // 每次结算先把缓存清零，再在下方候选扫描里顺带累计。对称性：d(i,j)=d(j,i)，
-    // 每个无序对只算一次 exp、同时记入两端（j>i 时）。连线参数退化（关连线/
-    // 无候选）时走早退分支的仅遮蔽扫描——生产默认路径永远不进该分支，卡面
-    // "不许新增独立 O(n²)"的预算只约束热路径。linkCheckInterval>1 的跳过帧
-    // 不刷新（与拓扑/能量快照同一口径）。纯几何，零 rng 消耗。
-    const bool wantShade = params_.shadeK > 0.0 && params_.shadeRadius > 0.0 &&
-                           params_.shadeSigma > 0.0;
-    const double twoSigma2 = 2.0 * params_.shadeSigma * params_.shadeSigma;
-    shade_.assign(n, 0.0);
-    if (n < static_cast<std::size_t>(2) || params_.linkMaxNeighbors <= 0 ||
-        params_.linkRadius <= 0.0) {
-        // 退化分支：没有候选扫描可搭。n<2 时遮蔽恒 0（不存在邻居，物理正确）；
-        // n>=2 且遮蔽开启时跑一趟仅遮蔽的对称对扫描（仅测试/关连线配置可达，
-        // 保证"关连线"不会顺带静默关闭自遮光）。
-        if (wantShade && n >= static_cast<std::size_t>(2)) {
-            for (std::size_t si = 0; si < n; ++si) {
-                if (!nodes_[si].isProducer()) continue;
-                for (std::size_t sj = si + 1; sj < n; ++sj) {
-                    if (!nodes_[sj].isProducer()) continue;
-                    const double d = torusDistance(nodes_[si].pos, nodes_[sj].pos,
-                                                   worldW_, worldH_);
-                    if (d < params_.shadeRadius) {
-                        const double w = std::exp(-(d * d) / twoSigma2);
-                        shade_[si] += w;
-                        shade_[sj] += w;
-                    }
-                }
-            }
-        }
-        return;
-    }
-    const std::size_t cap = static_cast<std::size_t>(params_.linkMaxNeighbors);
-    const double radius = params_.linkRadius;
-    const double rate = params_.linkTransferRate;
-    const double deadband = params_.linkDeadband;
+    const bool withLinks = nodes_.size() >= 2 && params_.linkMaxNeighbors > 0 &&
+                           params_.linkRadius > 0.0;
+    buildNeighborhood(withLinks);
+    if (!withLinks) return;
 
-    // (1) 每个存活节点的最近候选表（按 距离, 对方下标 升序，截取前 cap 个）。
-    //     R11 性能重写：全对 O(n²) 扫描 → 环面空间网格（cell = max(linkRadius,
-    //     shadeRadius)，3×3 邻域）。语义逐位等价的三个保证：
-    //       a) 候选集合不变：d ≤ radius 的 j 必在本 cell 或相邻 cell（cell ≥ radius）；
-    //       b) picks[i] 排序键 (d, j) 在互异 j 上是全序 → 排序结果与扫描顺序无关；
-    //       c) 遮蔽累加顺序不变：先收集 (i<j, w) 对再按 (i,j) 字典序回放——每个
-    //          shade_[k] 的加法序列与旧实现完全一致（浮点逐位相同）。
-    //     世界任一轴 < 3×cell（微型测试世界）时退回旧全对扫描，正确性优先。
-    const double cellSize = std::max(radius, params_.shadeRadius);
-    const bool useGrid = cellSize > 0.0 &&
-                         worldW_ >= 3.0 * cellSize && worldH_ >= 3.0 * cellSize;
-    std::vector<std::vector<std::pair<double, std::size_t>>> picks(n);
-    if (!useGrid) {
-        // ---- 旧全对扫描（微型世界/退化配置保底，与 R11 前逐位一致）----
-        for (std::size_t i = 0; i < n; ++i) {
-            if (!nodes_[i].isProducer()) continue;
-            for (std::size_t j = 0; j < n; ++j) {
-                if (j == i || !nodes_[j].isProducer()) continue;
-                const double d =
-                    torusDistance(nodes_[i].pos, nodes_[j].pos, worldW_, worldH_);
-                if (wantShade && j > i && d < params_.shadeRadius) {
-                    const double w = std::exp(-(d * d) / twoSigma2);
-                    shade_[i] += w;
-                    shade_[j] += w;
-                }
-                if (d > radius) continue; // 环距超限：不连
-                picks[i].push_back({d, j});
-            }
-            std::sort(picks[i].begin(), picks[i].end());
-            if (picks[i].size() > cap) picks[i].resize(cap);
-        }
-    } else {
-        // ---- 环面网格路径（生产默认路径；桶只装存活节点）----
-        const int cellsX = std::max(1, static_cast<int>(worldW_ / cellSize));
-        const int cellsY = std::max(1, static_cast<int>(worldH_ / cellSize));
-        std::vector<std::vector<std::size_t>> buckets(
-            static_cast<std::size_t>(cellsX) * static_cast<std::size_t>(cellsY));
-        for (std::size_t i = 0; i < n; ++i) {
-            if (!nodes_[i].isProducer()) continue;
-            int bx = static_cast<int>(nodes_[i].pos.x / cellSize);
-            int by = static_cast<int>(nodes_[i].pos.y / cellSize);
-            if (bx < 0) bx = 0;
-            if (by < 0) by = 0;
-            if (bx >= cellsX) bx %= cellsX;   // x∈[cellsX*cell, W) 溢出带 → 环回 0
-            if (by >= cellsY) by %= cellsY;
-            buckets[static_cast<std::size_t>(by) * cellsX + bx].push_back(i);
-        }
-        // 遮蔽对先收集后按 (i,j) 字典序回放（保证浮点加法序列与旧实现一致）。
-        struct ShadePair { std::size_t i; std::size_t j; double w; };
-        std::vector<ShadePair> shadePairs;
-        if (wantShade) shadePairs.reserve(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            if (!nodes_[i].isProducer()) continue;
-            int bx = static_cast<int>(nodes_[i].pos.x / cellSize);
-            int by = static_cast<int>(nodes_[i].pos.y / cellSize);
-            if (bx < 0) bx = 0;
-            if (by < 0) by = 0;
-            if (bx >= cellsX) bx %= cellsX;
-            if (by >= cellsY) by %= cellsY;
-            for (int dy = -1; dy <= 1; ++dy) {
-                const int ny = (by + dy + cellsY) % cellsY;
-                for (int dx = -1; dx <= 1; ++dx) {
-                    const int nx = (bx + dx + cellsX) % cellsX;
-                    const std::vector<std::size_t>& bucket =
-                        buckets[static_cast<std::size_t>(ny) * cellsX + nx];
-                    for (std::size_t bi = 0; bi < bucket.size(); ++bi) {
-                        const std::size_t j = bucket[bi];
-                        if (j == i) continue;
-                        const double d =
-                            torusDistance(nodes_[i].pos, nodes_[j].pos, worldW_, worldH_);
-                        if (wantShade && j > i && d < params_.shadeRadius) {
-                            shadePairs.push_back({i, j, std::exp(-(d * d) / twoSigma2)});
-                        }
-                        if (d > radius) continue; // 环距超限：不连
-                        picks[i].push_back({d, j});
-                    }
-                }
-            }
-            std::sort(picks[i].begin(), picks[i].end());
-            if (picks[i].size() > cap) picks[i].resize(cap);
-        }
-        if (wantShade) {
-            std::sort(shadePairs.begin(), shadePairs.end(),
-                      [](const ShadePair& a, const ShadePair& b) {
-                          if (a.i != b.i) return a.i < b.i;
-                          return a.j < b.j;
-                      });
-            for (std::size_t sp = 0; sp < shadePairs.size(); ++sp) {
-                shade_[shadePairs[sp].i] += shadePairs[sp].w;
-                shade_[shadePairs[sp].j] += shadePairs[sp].w;
-            }
-        }
-    }
-
-    // (2) 双向互选成边并结算：只从小下标侧发起（i<j 有序对，每对至多一次）。
-    for (std::size_t i = 0; i < n; ++i) {
-        if (!nodes_[i].isProducer()) continue;
-        for (const std::pair<double, std::size_t>& pr : picks[i]) {
-            const std::size_t j = pr.second;
-            if (j <= i) continue; // 有序对去重
-            bool mutual = false;
-            for (const std::pair<double, std::size_t>& back : picks[j]) {
-                if (back.second == i) { mutual = true; break; } // j 回选 i
-            }
-            if (!mutual) continue;
+    // Only mutual choices transfer energy. Preserve (source, distance, target)
+    // order because each transfer changes the balance seen by subsequent ones.
+    for (std::size_t i = 0; i < picks_.size(); ++i) {
+        for (const auto& choice : picks_[i]) {
+            const auto j = choice.second;
+            if (j <= i) continue;
+            if (!std::binary_search(picks_[j].begin(), picks_[j].end(), Neighbor{choice.first, i}))
+                continue;
             CyanoNode& a = nodes_[i];
             CyanoNode& b = nodes_[j];
             CyanoNode& hi = a.energy >= b.energy ? a : b;
             CyanoNode& lo = a.energy >= b.energy ? b : a;
             const double diff = hi.energy - lo.energy;
-            if (diff <= deadband) continue; // 防抖：差值过小不传输
-            const double amount = diff * rate;
+            if (diff <= params_.linkDeadband) continue;
+            const double amount = diff * params_.linkTransferRate;
             hi.energy -= amount;
             lo.energy += amount;
             linkMoved_ += amount;
             ++linkEdges_;
-            // R1-B：记录成交边（两端点 id，按 (小,大) 有序对存储——i<j 遍历序保证）。
             links_.push_back({a.id, b.id});
         }
     }
@@ -795,25 +711,7 @@ void CyanoField::restoreForSaveLoad(std::vector<CyanoNode> nodes, EntityId nextI
 }
 
 void CyanoField::refreshShadeCache() {
-    const std::size_t n = nodes_.size();
-    shade_.assign(n, 0.0);
-    if (n < 2) return;
-    if (!(params_.shadeK > 0.0) || !(params_.shadeRadius > 0.0) ||
-        !(params_.shadeSigma > 0.0)) return;
-    const double twoSigma2 = 2.0 * params_.shadeSigma * params_.shadeSigma;
-    for (std::size_t i = 0; i < n; ++i) {
-        if (!nodes_[i].isProducer()) continue;
-        for (std::size_t j = i + 1; j < n; ++j) {
-            if (!nodes_[j].isProducer()) continue;
-            const double d = torusDistance(nodes_[i].pos, nodes_[j].pos,
-                                           worldW_, worldH_);
-            if (d < params_.shadeRadius) {
-                const double w = std::exp(-(d * d) / twoSigma2);
-                shade_[i] += w;
-                shade_[j] += w;
-            }
-        }
-    }
+    buildNeighborhood(false);
 }
 } // namespace agentsim
 

@@ -67,7 +67,16 @@ bool parseCli(int argc, char** argv, CliOptions& out, std::string& err) {
         if (arg == "--help") { out.help = true; return true; }
         if (arg == "--version") { out.version = true; return true; }
         if (arg == "--audit") { out.audit = true; continue; }
-        if (arg == "--research") { out.research = true; continue; }
+        if (arg == "--research" || arg == "--research-binary") {
+            const bool binary = arg == "--research-binary";
+            if (out.research && out.researchBinary != binary) {
+                err = "choose either --research or --research-binary";
+                return false;
+            }
+            out.research = true;
+            out.researchBinary = binary;
+            continue;
+        }
         if (arg == "--render") { out.render = true; continue; }
         if (arg == "--no-render") { out.render = false; continue; }
         if (arg == "--width" || arg == "--height") {

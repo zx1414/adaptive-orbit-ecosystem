@@ -19,6 +19,7 @@ saves/
 *.snap
 *.trace
 *.csv
+!learn/foraging.csv
 *.profraw
 tests/artifacts/
 frontend/build/

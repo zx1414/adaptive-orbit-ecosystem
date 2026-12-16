@@ -36,6 +36,15 @@ TEST(torus_delta_cross_edges) {
     CHECK_NEAR(agentsim::torusDistance(Vec2{0, 0}, Vec2{W - 1, 0}, W, H), 1.0, 1e-12);
 }
 
+TEST(torus_delta_multiple_wraps_and_half_width_ties) {
+    const auto d = agentsim::torusDelta({W * 3, -H * 2}, {-W * 1.5, H * 3.5}, W, H);
+    CHECK(d.x == -W * 0.5);
+    CHECK(d.y == H * 0.5);
+    const auto exact = agentsim::torusDelta({0, 0}, {W, -H}, W, H);
+    CHECK(exact.x == 0.0 && exact.y == 0.0);
+    CHECK(std::signbit(exact.y));
+}
+
 TEST(torus_delta_diagonal) {
     // 对角跨两轴：从 (1,1) 到 (98,48)，最小缠绕位移为 (-3,-3) 而非 (97,47)。
     Vec2 d = agentsim::torusDelta(Vec2{1, 1}, Vec2{W - 2, H - 2}, W, H);

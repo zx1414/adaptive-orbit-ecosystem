@@ -14,6 +14,7 @@
 #include "core/Config.h"
 #include "core/PCG32.h"
 #include "core/Types.h"
+#include "core/TorusGrid.h"
 #include "behavior/AgentBehavior.h"
 #include "decision/IDecisionPolicy.h"
 #include "environment/AgentEnvironment.h"
@@ -165,7 +166,15 @@ private:
     AgentObservation observe(const Nucleus& n, PCG32& sensingRng) const;
     ActionVector chooseAction(Nucleus& n, const AgentObservation& observation);
     bool advance(const DecideBatch* decide, std::vector<AgentOutcome>* outcomes);
+    bool prepareDecisions(const DecideBatch* decide);
+    void applyAction(Nucleus& n, const AgentObservation& observation, const ActionVector& action);
+    void requestGraze(Nucleus& n, std::size_t row);
+    void settleGrazing(std::vector<AgentOutcome>* outcomes);
+    void reproduceAndDetach();
+    void settleFreeBalls();
+    void advanceEnvironment();
     void spawnNuclei();
+    void syncTuning();
 
     // ---- R7-B：球世界积分（本卡实现）----
     // ballWorldStep：全部球（nuclei_[i].balls + freeBalls_）的力场求和 + 积分。
@@ -189,6 +198,16 @@ private:
     // env_.tick() 之前推进；账目由组合根按 CyanoStepReport 记入 ledger_
     //（模块本身不碰账本）。
     CyanoField cyano_;
+    // Reused temporaries, not part of a save or state hash. Alive rows refer
+    // to the population at tick start and remain valid until compaction.
+    struct FrameBuffers {
+        TorusGrid food;
+        std::vector<std::size_t> alive;
+        std::vector<AgentObservation> observations;
+        std::vector<ActionVector> actions;
+        std::vector<GrazeRequest> requests;
+        std::vector<std::size_t> parents;
+    } frame_;
     AgentLedger ledger_;
     std::vector<Nucleus> nuclei_;
     // R7-B：球世界积分（本卡实现）

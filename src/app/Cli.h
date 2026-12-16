@@ -27,6 +27,7 @@ struct CliOptions {
     std::string scenario = "standard";
     std::string extensionsDirectory;
     bool research = false;
+    bool researchBinary = false;
     std::string policy = config.policy.name;
     int nuclei = -1;              // mirror of config.colony.nuclei; -1 = not specified
     double thermalWThermal = -1.0; // mirror of --thermal-w-thermal; <0 = not specified

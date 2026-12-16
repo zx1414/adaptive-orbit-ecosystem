@@ -35,6 +35,7 @@ public:
     double preferred() const;
     // 该点温度偏离最适温度的归一化失真度 [0,1]，供感知层使用。
     double distortion(Vec2 pos) const;
+    double distortionFromSample(double temperature) const;
 
     std::size_t sourceCount() const;
     const std::vector<TemperatureSource>& sources() const { return sources_; }

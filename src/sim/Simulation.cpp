@@ -20,38 +20,7 @@
 
 namespace agentsim {
 namespace {
-// R2-A：kReproCap/kReproEnergyGate/kReproChanceP 全部删除。
-//   种群承载力由能量自然决定：核能量 > genome.energyThreshold（基因，80~200）时繁殖
-//   （reproduce 内零和转移，无外生注入）；ColonyConfig::maxNuclei（默认 300）只是
-//   O(n²) 对核物理的性能护栏。繁殖是确定性事件：基因门槛满足即繁殖（GOAL-ECOLOGY
-//   §三.5：承载力不能是外生常数）。旧的 0.2%/tick 随机采样闸删除。
-// S22 接线：蓝细菌池 id。旧实现与 kFoodPoolId（=0，AgentBehavior.h）取同一值：
-// 两者同为"环境生产者池"——蓝细菌是环境层向第一营养级供能的生产者，
-// 账本按 id 归并生产者流量（injectPrimary/dissipate 主体），捕食的
-// 流向约定（kCyanoPoolId -> 核）与旧食物池同一主体。R1-B 后 Food 已删除，
-// 该池语义完全归于蓝细菌。
-constexpr EntityId kCyanoPoolId = 0; // = kFoodPoolId（AgentBehavior.h）
-// R2-A（基因驱动捕食）：每口原始激励 = genome.cyanoPreference * kGrazeBiteFraction
-// * 猎物能量（**与核自身能量无关**——捕食强度由基因决定，不再"系统按核能量随机喂饭"）。
-// 0.05 = 生态标定（替代卡面的 0.15，理由如下，这是承载力校准不是作弊）：
-//   供给：节点数 64 × 光合净增（0.5 光照下 ~0.48/tick，能量帽下被截断）≈ 30 能量/tick
-//   需求：核数 × 每口 taken ≈ N × pref(0.5) × f × E(100) × rate(0.126) = N × 0.63 × f/tick
-//   f=0.15 时 24 核需求 45 > 30 供给 → 蓝细菌崩塌 → 全员饿死（实测 seed42 t<2000 灭绝）。
-//   f=0.05 时需求 = N × 0.0315/tick → 承载力 N* ≈ 950？？不——能量帽限制供给上限
-//   30，N* ≈ 30/0.315 ≈ 95 核。即种群自然平衡在 ~95 核（< maxNuclei 300 护栏），
-//   且随光强昼夜波动——这正是 GOAL-ECOLOGY §一.2 要的"承载力由能量决定"。
-// R3-A：kGrazeBiteFraction 从 constexpr 提升为 cfg.nucleus.grazeBiteFraction
-//（默认仍 0.05 = R2-A 标定值；R3-A 标定与承载力分析见 Config.h NucleusTuning 注释
-// 与下方使用点）。提升动机：该系数 × 捕食避难所共同决定消费者平衡种群
-// N* ∝ 1/grazeBiteFraction——参数扫描（build 临时 sweep 工具）实测 refuge=15 时
-// N*≈350 撞 maxNuclei=300 护栏锁死（boom-bust 消失但种群锁死、r=+0.8），
-// 需要把系数提到 N* 落回护栏下方，消费端才由食物稀缺真实调节。
-// R2-A：核死亡 30% 遗产分配给最近蓝细菌的搜索半径（ECOLOGY-DESIGN §三.2 营养循环；
-// 找不到分解者时全额耗散——能量绝不滞留）。
-// 规则 v2（P0-3）：单核每帧的摄食处理能力上限（组织量）。
-// 这是"处理食物依旧花时间"的另一个落点：一口不能吞下无限多的组织。
-// 取值参照 maxMaterial（120）的 1/4——一次咬掉活组织的一小部分，
-// 配合消化冷却构成"吃一口要等一会儿"的节奏。
+constexpr EntityId kCyanoPoolId = 0;
 constexpr double kGrazeAbilityPerTick = 30.0;
 constexpr std::uint32_t kSporeMaturationTicks = 90;
 constexpr std::uint32_t kAdultFeedingTicks = 12;
@@ -149,94 +118,9 @@ Simulation::Simulation(const SimConfig& cfg, std::unique_ptr<IDecisionPolicy> po
     // R1-B：地形谓词照常绑定（环境层接口保留；Food 撒点已删除，无生产调用方）。
     env_.setBlockedPredicate(&terrainBlockedPredicate, &terrain_);
     spawnNuclei();
-    // S22 接线：蓝细菌场初始化。顺序固定在 spawnNuclei() 之后——地形撒点、
-    // 核出生、蓝细菌播种依次消耗 rng_，锁定 RNG 消耗流（确定性红线）。
-    // R1-B：初始第一营养级库存 = cfg.cyano 节点数（--cyano-nodes /
-    // --cyano-max-nodes 覆盖 CyanoParams；FoodConfig 已删除，不再有食物撒点）。
-    CyanoParams cp; // 默认参数：光合/代谢/分裂/产球均用模块标定值
-    cp.nodeSeedCount = cfg_.cyanoNodeCount;
-    cp.maxNodes = cfg_.cyanoMaxNodes;
-    // R3-A：CyanoTuning -> CyanoParams 构造期**全量**白盒镜像（与 applyConfig
-    // 同一份字段清单，出生引导量 nodeSeedCount/maxNodes 仍由 cyanoNodeCount/
-    // cyanoMaxNodes 覆盖）。此前构造期只认 CyanoParams 结构体默认值，cfg.cyanoTuning
-    // 的任何构造期配置都被静默忽略（shade 三参数最先暴露这一点）；R3-A 标定
-    //（photosynthesisRate 0.35 / metabolismRate 0.05）经由本镜像进入 CLI 默认运行。
-    {
-        const CyanoTuning& ct = cfg_.cyanoTuning;
-        cp.photosynthesisRate = ct.photosynthesisRate;
-        cp.lightHalfSaturation = ct.lightHalfSaturation;
-        cp.metabolismRate = ct.metabolismRate;
-        cp.energyCap = ct.energyCap;
-        cp.reproductionCost = ct.reproductionCost;
-        cp.reproductionProbability = ct.reproductionProbability;
-        cp.reproductionOffset = ct.reproductionOffset;
-        cp.minSeparation = ct.minSeparation;
-        cp.linkRadius = ct.linkRadius;
-        cp.linkMaxNeighbors = ct.linkMaxNeighbors;
-        cp.linkTransferRate = ct.linkTransferRate;
-        cp.linkDeadband = ct.linkDeadband;
-        cp.linkCheckInterval = ct.linkCheckInterval;
-        cp.conversionRate = ct.conversionRate;
-        cp.hueJitterSigma = ct.hueJitterSigma;
-        // R7-C：聚落播种形状镜像（seed() 消费；nodeSeedCount/maxNodes 仍由
-        // cyanoNodeCount/cyanoMaxNodes 覆盖，见上方出生引导量注释）。
-        cp.cyanoColonies = ct.cyanoColonies;
-        cp.clusterSpread = ct.clusterSpread;
-        cp.shadeK = ct.shadeK;
-        cp.shadeRadius = ct.shadeRadius;
-        cp.shadeSigma = ct.shadeSigma;
-        // 规则 v2：组织/养分参数（白盒镜像同一份清单）。
-        cp.minStructure = ct.minStructure;
-        cp.maxMaterial = ct.maxMaterial;
-        cp.initialMaterial = ct.initialMaterial;
-        // 播种能量：配置键 cyano_initial_energy 一直是"存了但没人读"的死参数
-        // （RuntimeTuning 里有字段、注释写着"现固定 0，R4 消费"）。规则 v2
-        // 让它真正生效——播种能量为 0 会让整片菌落在第一帧饿死。
-        cp.seedEnergy = cfg_.runtime.cyanoInitialEnergy;
-        cp.growthPerTick = ct.growthPerTick;
-        cp.nutrientPerMaterial = ct.nutrientPerMaterial;
-        cp.growthEnergyCost = ct.growthEnergyCost;
-        cp.assimilation = ct.assimilation;
-        cp.sporeMaturationTicks = cfg_.sporeEcology ? kSporeMaturationTicks : 0;
-    }
-    // R3-A：NucleusTuning 的三个 R3-B 同义键构造期镜像进 bp_（与 applyConfig 的
-    // 行为层同步同一份清单）。此前 bp_ 全用行为层默认，CLI 默认运行从未消费
-    // cfg.nucleus.*——respirationBase 0.012 标定经由本镜像才真正生效。
-    // 默认值逐位等于行为层默认（除 respirationBase 0.012 vs 0.008，R3-A 有意上调），
-    // 其余两键（locomotionCost/cyanoPredationRadius）默认同值，回归逐位安全。
-    bp_.respirationBase = cfg_.nucleus.respirationBase;
-    bp_.locomotionCost = cfg_.nucleus.locomotionCost;
-    bp_.cyanoPredationRadius = cfg_.nucleus.cyanoPredationRadius;
-    bp_.speedCostExponent = cfg_.nucleus.speedCostExponent; // R11-P1-3 接线镜像
-    bp_.damping = cfg_.nucleus.damping;
-    bp_.organBalance = cfg_.sporeEcology;
-    if (bp_.organBalance) {
-        bp_.nativeCap = 125.0;
-        bp_.moveK = 6.0;
-    }
-    bp_.reproductionCostRatio = cfg_.nucleus.reproductionCostRatio;
-    // R7-B：BallTuning -> 行为层 BallFieldParams 构造期镜像（与 bp_ 同一模式：
-    // 组合根参数流，非实体写；applyConfig 同步同一清单）。R6-C Config.h 注释口径：
-    // near_repel_radius 8 / detach_radius 60 / ball_ball_repel_radius 6 /
-    // same_owner_attract_radius 40（R6-C 已把 Config 默认标定到本项目尺度）。
-    ballField_.damping = cfg_.ball.damping;
-    ballField_.radialK = cfg_.ball.radialK;
-    ballField_.tangentialK = cfg_.ball.tangentialK;
-    ballField_.nearRepelRadius = cfg_.ball.nearRepelRadius;
-    ballField_.ballRepelRadius = cfg_.ball.ballRepelRadius;
-    ballField_.ballRepelK = cfg_.ball.ballRepelK;
-    ballField_.sameOwnerAttractRadius = cfg_.ball.sameOwnerAttractRadius;
-    ballField_.sameOwnerAttractK = cfg_.ball.sameOwnerAttractK;
-    ballField_.maxSpeedShield = cfg_.ball.maxSpeedShield;
-    ballField_.maxSpeedResource = cfg_.ball.maxSpeedResource;
-    ballField_.maxSpeedScout = cfg_.ball.maxSpeedScout;
-    ballField_.followCoupling = cfg_.ball.followCoupling;
-    ballField_.followBoost = cfg_.ball.followBoost;
-    ballField_.detachRadius = cfg_.ball.detachRadius;
-    ballField_.lossCost = cfg_.ball.lossCost;
-    cyano_ = CyanoField(cp);
-    cyano_.seed(static_cast<int>(cp.nodeSeedCount), cfg_.world.width,
-                cfg_.world.height, rng_);
+    // Keep the founding RNG order and fertility thresholds of existing games.
+    syncTuning();
+    cyano_.seed(static_cast<int>(cfg_.cyanoNodeCount), cfg_.world.width, cfg_.world.height, rng_);
     ledger_.injectPrimary(kCyanoPoolId, cyano_.totalEnergy());
     // ---- 规则 v2（P1）：物质场初始化 ----
     // 开局存量必须能被解释（A7）：播种出来的组织（nodeSeedCount × initialMaterial）
@@ -333,19 +217,7 @@ void Simulation::spawnNuclei() {
 
 // 主循环单步：感知 → 决策 → 行为 → 环境推进 → 审计。
 AgentObservation Simulation::observe(const Nucleus& n, PCG32& sensingRng) const {
-    // S17 接线（曾被 A 的 Simulation.cpp 覆盖，现恢复）：侦察球是菌落对外感知的
-    // **唯一**来源。不传 scoutCount 的话每个核都停在"原生盲区"（半径 1/4），
-    // C 实现的 S17 就形同虚设。资源球不计入（用户明确纠正：资源球对感知零影响）。
-    int scoutCount = 0;
-    for (const Ball& sb : n.balls) {
-        if (sb.type == BallType::Scout) ++scoutCount;
-    }
-    // T43：地形传入感知层（s[17] 采样叠加温度区偏移）与行为层（resolveMove + 移动耗能倍率）。
-    // R1-B：感知层"食物特征"维的候选 = 蓝细菌节点容器（唯一食物来源）。
-    // R2-A：TargetList（可施力目标）随感知产出。当前感知层尚未产出 TargetList
-    //（契约已定，决策侧接线由 R2-C 承担），组合根先用确定性自算兜底：
-    // 收集 forceRange 内最近的自由球（targets[0] 最近），不消耗 rng。
-    // 这样 forceSlot 管线今天就是活的：任何决策层写出 forceSlot 即生效。
+    // Gather nearby free balls and the nearest nucleus without consuming RNG.
     TargetList targets;
     {
         const double rangeScan = n.genome.forceRange >= 0.0 && n.genome.forceRange <= 1e300
@@ -379,13 +251,6 @@ AgentObservation Simulation::observe(const Nucleus& n, PCG32& sensingRng) const 
             targets.items[pos] = item;
         }
     }
-    // ---- R2 接线（重建 2026-11-01 08:20）：把 s[18..23] 的六个新维真正喂上 ----
-    // 这段曾在 A 合并时丢失（A 沙箱的 Simulation.cpp 基于旧版同步，覆盖了它），
-    // 导致感知扩展到 24 维但生产路径后 6 维恒哨兵值 = 死代码。
-    // 三处计算全部只读扫描，不消耗 rng：
-    //   · 最近邻核：O(n) 扫描（与下面 socialAccelerations 的 O(n²) 相比可忽略）
-    //   · energyRatio：n.energy / n.cap
-    //   · TargetList：本核 forceRange 内的球（自由球 + 自己的球），按环距升序取前 8
     NeighborInfo nearest{};
     {
         const double sight = (n.genome.nucleusSightRadius > 0.0)
@@ -418,9 +283,8 @@ AgentObservation Simulation::observe(const Nucleus& n, PCG32& sensingRng) const 
     // 资源球/护盾球在结构上无法进入这张表（按 type 过滤），所以"资源球
     // 不提供视野"是构造性成立，不靠调用方自觉。
     std::vector<ScoutSample> scoutSamples;
-    if (scoutCount > 0) {
+    if (!n.balls.empty()) {
         const double controlR = cfg_.ball.scoutControlRadius;
-        scoutSamples.reserve(static_cast<std::size_t>(scoutCount));
         for (const Ball& sb : n.balls) {
             if (sb.type != BallType::Scout) continue;
             if (sb.ownerId != n.id) continue;
@@ -441,7 +305,7 @@ AgentObservation Simulation::observe(const Nucleus& n, PCG32& sensingRng) const 
     };
     SensorVector sv = sense(env_, n.pos, n.vel, n.speed, cfg_.policy, &sensingRng,
                             cyano_.nodes(), temp_, &terrain_, 0,
-                            nearest, energyRatio, targets, scoutSamples, edibleOf);
+                            nearest, energyRatio, targets, scoutSamples, edibleOf, &frame_.food);
     if (!cfg_.simultaneousDecisions) sv.foodIds = {};
     sv.feedingTarget = n.feedingTarget;
     sv.biteRadius = cfg_.sporeEcology ? bp_.cyanoPredationRadius : 0.0;
@@ -473,246 +337,200 @@ bool Simulation::stepWithActions(const DecideBatch& decide, std::vector<AgentOut
 }
 
 bool Simulation::advance(const DecideBatch* decide, std::vector<AgentOutcome>* outcomes) {
-    const bool batched = cfg_.simultaneousDecisions || decide != nullptr;
-    std::vector<AgentObservation> observations;
-    std::vector<ActionVector> actions;
-    std::map<EntityId, std::size_t> outcomeIndex;
-    if (batched) {
-        auto sensingRng = rng_;
-        observations.reserve(aliveCount_);
-        for (const Nucleus& n : nuclei_) {
-            if (n.alive) observations.push_back(observe(n, sensingRng));
-        }
-        if (decide && (!(*decide)(tick_, observations, actions) ||
-                       actions.size() != observations.size())) return false;
-        rng_ = sensingRng;
-    }
+    if (!prepareDecisions(decide)) return false;
+    frame_.parents.clear();
+    frame_.requests.clear();
     if (outcomes) {
         outcomes->clear();
-        outcomes->reserve(observations.size());
-        for (const auto& observation : observations) {
-            outcomeIndex.emplace(observation.id, outcomes->size());
-            outcomes->push_back({observation.id, observation.energy});
-        }
-    }
-    const double dt = 1.0;
-    std::vector<std::size_t> reproParents;
-    std::vector<GrazeRequest> pendingGraze;
-    std::size_t observationIndex = 0;
-    for (std::size_t i = 0; i < nuclei_.size(); ++i) {
-        Nucleus& n = nuclei_[i];
-        if (!n.alive) continue;
-        const bool wasAlive = n.alive;
-        const AgentObservation observation = batched ? observations[observationIndex] : observe(n, rng_);
-        const ActionVector act = decide ? actions[observationIndex] : chooseAction(n, observation);
-        ++observationIndex;
-        const TargetList& targets = observation.targets;
-        // GOAL 呼吸温度接线：取核所在点的温度失真度（与 sense 的 s[16] 同源，
-        // 同为 temp.distortion(n.pos)），作为末位实参喂给呼吸耗能温度因子。
-        // R2-A §5 两阶段积分：先对全体核算社会加速度（本 pass，只读全种群），
-        // 再经 externalAcc 参数在 apply 里统一积分——消除核间作用顺序依赖。
-        Vec2 socialAcc{0.0, 0.0};
-        AgentBehavior::socialAccelerations(n, env_, nuclei_, act, socialAcc);
-        // R2-A §6 点名施力：决策层 forceSlot 意图（当前策略未产出意图，
-        // act.forceSlot 恒 -1 时本段零成本直通）。目标球 id -> freeBalls_ 查找；
-        // 命中且仍在 genome.forceRange 内才结算（applyNamedForce 内部再验一次）。
-        if (act.forceSlot >= 0 && !freeBalls_.empty()) {
-            const int slot = act.forceSlot < kMaxForceTargets ? act.forceSlot : -1;
-            if (slot >= 0 && slot < targets.count) {
-                const EntityId wantId = targets.items[slot].id;
-                for (Ball& fb : freeBalls_) {
-                    if (fb.id != wantId) continue;
-                    // 施力时刻重取环距（感知快照可能已过时一帧）。
-                    const double dNow = env_.torusDistance(n.pos, fb.pos);
-                    (void)AgentBehavior::applyNamedForce(n, fb, act, targets, slot,
-                                                         dNow, ledger_, bp_);
-                    break;
-                }
-            }
-        }
-        AgentBehavior::apply(n, act, env_, ledger_, dt, bp_, rng_, &terrain_,
-                             temp_.distortion(n.pos), socialAcc);
-        // ---- R1-B 捕食（确定性语义）：核在 cyanoPredationRadius 内找最近蓝细菌节点吃 ----
-        // 为什么必须接：CyanoField 只做光合（产能量），如果不接捕食，蓝细菌就是
-        // 一个**只进不出的能量源**。实测接线到主循环后总能量从 1800 涨到 58262
-        // 且持续上升，同时节点数暴涨导致 O(n²) 的 linkTransfer 把 4000 tick 拖到 61 秒。
-        // 捕食是让能量回到食物链的唯一出口。
-        //
-        // R1-B 语义变更（任务卡 §2）：旧的"25% 随机触发 + 每口 4% 核能量 × 0.6 转化"
-        // 改为**确定性**——核每帧都尝试在 bp_.cyanoPredationRadius 内找**最近**节点，
-        // 按转化率吃，不加额外随机门槛；随机性由基因 cyanoPreference/消化率
-        //（进入 CyanoField::cyanoConversionRate 的转化率公式）体现。
-        //
-        // 转化率公式（v2.3.1）：rate = cyanoConversionRate(mode, maxSpeed, maxAccel,
-        // digestion) —— 基率 = CyanoParams.conversionRate（ R1-B 落点：消化效率基因），
-        // 行为层最大速度/加速度作为"核越快越难抓"的惩罚输入；最后 clamp 到
-        // [conversionMinRate, conversionMaxRate]。捕获量 = taken = min(rawEnergy * rate,
-        // node.energy)，rawEnergy = n.energy * kGrazeFraction（口径与旧版逐位一致）。
-        //
-        // RNG 消耗顺序声明（R1-B 重新固定）：**本段不消耗 rng**。
-        // "找最近节点"是确定性环距扫描，graze() 是确定性扣款（CyanoField 不含任何
-        // rng 抽取）；旧版此处的 rng_.nextDouble() < kGrazeChance 消耗点已被删除。
-        // 全 tick 的 rng 消耗点只剩：核循环内的 sense 读噪声 / apply 写噪声与
-        // T08 触发 / 繁殖变异（reproduce 内 genomeMutate 50 次 + 出生偏移 2 次，
-        // R2-A 重新标定），以及帧尾 cyano_.step() 的播种式消耗（顺序见 CyanoNode.h
-        // 文件头）。同 seed 双跑逐字节一致由 double-run 门禁与 wiring_deterministic
-        // 单测把守。
-        //
-        // 生态平衡账（R1-B 标定）：光合供给 ≈ 节点数(≤maxNodes) × 每 tick 净光合(~0.6)；
-        // 捕食需求 ≈ 核数 × (核能 × 0.04 × 转化率)。转化率公式把快速/高机动的核
-        // 自动打折（mode 1/2/3），配合 maxNodes 护栏，第一营养级不被吃绝
-        //（wiring_cyano_grows_with_sun / 20k 审计双闸把守）。
-        // ---- 规则 v2（P0-3）：这里**只登记请求**，不吃 ----
-        // 关键变化：旧版在核循环里直接吃（"谁先被遍历谁先吃"），于是同一帧里
-        // 后遍历的核可能发现节点已被前一个吃光——同时争食的结果依赖于核数组
-        // 的排列顺序，这是本轮要消灭的行为（验收 A2）。
-        // 现在本循环只收集 (nucleusId, nodeId, wantMaterial, efficiency)：
-        // 目标选择仍在本核的局部信息下做（感知半径内、可食量 > 0 的最近节点），
-        // 但**分配**推迟到循环结束后由 CyanoField::grazeBatch 统一结算。
-        if (n.alive && n.genome.cyanoPreference > 0.0 &&
-            (cfg_.sporeEcology || n.digestCooldown == 0)) {
-            EntityId preyId = 0;
-            double bestD2 = 0.0;
-            double preyEdible = 0.0;
-            double preyEnergyDensity = 0.0;
-            bool preySpore = false;
-            const double preyR = bp_.cyanoPredationRadius;
-            const CyanoParams& cpar = cyano_.params();
-            bestD2 = preyR * preyR;
-            // 目标选择与感知/感知层使用**同一份**可食量定义（CyanoField::edibleOf）：
-            // 已无可食组织的节点不再是候选，所以最近的"吃空的"节点不会挡住
-            // 旁边还能吃的那个（验收 A3）。
-            for (const CyanoNode& c : cyano_.nodes()) {
-                if (!c.alive) continue;
-                const double edible = CyanoField::edibleOf(c, cpar);
-                if (!(edible > 0.0)) continue;   // 吃空的节点：跳过（不再是候选）
-                const Vec2 dv = env_.torusDelta(n.pos, c.pos);
-                const double d2 = dv.x * dv.x + dv.y * dv.y;
-                if (d2 < bestD2) {
-                    bestD2 = d2;
-                    preyId = c.id;
-                    preyEdible = edible;
-                    preyEnergyDensity = c.energy / c.material;
-                    preySpore = c.isSpore();
-                }
-            }
-            bool ready = preyId != 0;
-            if (cfg_.sporeEcology) {
-                if (ready && !preySpore && n.speed <= kAdultFeedingSpeed) {
-                    if (n.feedingTarget != preyId) n.feedingTicks = 0;
-                    n.feedingTarget = preyId;
-                    if (n.feedingTicks < kAdultFeedingTicks) ++n.feedingTicks;
-                    ready = n.feedingTicks >= kAdultFeedingTicks;
-                } else {
-                    n.feedingTarget = 0;
-                    n.feedingTicks = 0;
-                    ready = ready && preySpore;
-                }
-            }
-            if (ready && n.digestCooldown == 0) {
-                // 每口量：基因意愿 × 口粮系数 × **可食量**（不是节点的全部能量）。
-                // 与核自身能量、核的速度/加速度、上一次进食位置都无关——
-                // 这就是 A1 要求的"同一摄食条件"。
-                const double proportionalBite = n.genome.cyanoPreference *
-                                                cfg_.nucleus.grazeBiteFraction * preyEdible;
-                const double minBite = cfg_.sporeEcology ? 2.5 : 1.0;
-                const double want = preySpore ? preyEdible : (proportionalBite > 0.0
-                    ? std::min(preyEdible, std::max(minBite, proportionalBite)) : 0.0);
-                // 同化率：**唯一**一条，只由基率与消化基因决定（规则 v2 删除
-                // 了按最高速度/加速度折减与迁移回报两条修正）。
-                double efficiency = cpar.conversionRate * n.genome.cyanoDigestion;
-                if (!(efficiency > 0.0)) efficiency = 0.0;
-                if (efficiency > 1.0) efficiency = 1.0;
-                // 摄食能力上限：一口能处理的量受"消化能力"约束，与储量余量
-                // 一起构成 want 的上限（请求本身不能超过能咽下的量）。
-                const double capacityNow = static_cast<double>(kGrazeAbilityPerTick);
-                double wantCapped = want < capacityNow ? want : capacityNow;
-                // 实际储存余量：核体容量满了以后再吃也装不下（多出来的物质
-                // 会浪费掉），所以请求量也要受余量限制。
-                const double room = AgentBehavior::availableEnergyStorage(n);
-                const double absorbedPerMaterial = efficiency * preyEnergyDensity;
-                if (!(efficiency > 0.0)) wantCapped = 0.0;
-                else if (absorbedPerMaterial > 0.0)
-                    wantCapped = std::min(wantCapped, room / absorbedPerMaterial);
-                if (wantCapped > 0.0) {
-                    GrazeRequest req;
-                    req.nucleusId = n.id;
-                    req.nodeId = preyId;
-                    req.wantMaterial = wantCapped;
-                    req.efficiency = efficiency;
-                    pendingGraze.push_back(req);
-                }
-            }
-        }
-        // P2 死亡可观测（纯观测，不动账目）；同步维护 aliveCount_ 缓存。
-        if (wasAlive && !n.alive) { --aliveCount_; ++deathCount_; }
-        // ---- R2-A：消化冷却递减（每帧一次，任何核都递减； 出生即捕食）。
-        if (n.digestCooldown > 0) --n.digestCooldown;
-        // ---- R2-A：繁殖闸基因化 + 种群护栏 ----
-        // 能量 > genome.energyThreshold（基因，80~200）即繁殖：确定性事件，
-        // 无随机采样闸（旧 kReproChanceP=0.002 删除）。承载力由能量自然决定——
-        // 门槛高/捕食差的基因型达不到阈值就被淘汰，这正是选择。
-        // maxNuclei（默认 300）只是性能护栏，正常永远撞不到。
-        // 下标收集后循环外统一执行（reproduce push_back 会使引用失效，防 UB）。
-        if (n.alive && n.energy > n.genome.energyThreshold &&
-            aliveCount_ < cfg_.colony.maxNuclei) {
-            reproParents.push_back(i);
-        }
-    }
-    // ==================== 规则 v2（P0-3）：摄食批结算 ====================
-    // 循环已结束，全部请求都登记完毕。这里一次性交给环境层分配：
-    //   同一节点的总需求超过可食量时按请求占比分配，且结算顺序与核的遍历
-    //   顺序无关（grazeBatch 内部按 (nodeId, nucleusId) 排序）——A2 的判据。
-    // 然后把每份配额回填到个体（行为层是唯一写点：absorbGraze）。
-    if (!pendingGraze.empty()) {
-        const std::vector<GrazeGrant> grants = cyano_.grazeBatch(pendingGraze);
-        // grants 的顺序与 pendingGraze **不同**（内部排过序），所以按
-        // (nucleusId, nodeId) 建索引回填，而不是按下标配对。
-        for (const GrazeGrant& g : grants) {
-            if (!(g.material > 0.0)) continue;
-            Nucleus* eater = nullptr;
-            for (Nucleus& cand : nuclei_) {
-                if (cand.id == g.nucleusId && cand.alive) { eater = &cand; break; }
-            }
-            if (eater == nullptr) continue;
-            const AgentBehavior::GrazeResult res = AgentBehavior::absorbGraze(
-                *eater, g.material, g.energyTransferred, g.efficiency, ledger_);
-            if (outcomes) {
-                auto& outcome = (*outcomes)[outcomeIndex.at(g.nucleusId)];
-                outcome.materialTaken += res.materialTaken;
-                outcome.energyAbsorbed += res.energyAbsorbed;
-            }
-            grazeTaken_ += res.materialTaken;
-            grazeAbsorbed_ += res.materialAbsorbed;
-            grazeRejected_ += res.materialRejected;
-            // 未同化的组织回到环境：这是"取走量"与"吸收量"之间的差额的
-            // 明确去向（不是凭空消失）。放进当地残骸 → 局部分解 → 养分。
-            if (res.materialRejected > 0.0) {
-                nutrients_.addDebris(eater->pos, res.materialRejected);
-            }
-            // 处理时间：吃到了就进入消化冷却（吃一口消化一轮）。
-            // 消化基因高 → 冷却短。"快跑少吃 vs 慢爬猛吃"分化的另一半，
-            // 它不是摄食量折扣，而是"多久能吃下一口"。
-            eater->digestCooldown =
-                static_cast<int>(std::ceil(1.0 / (0.5 + eater->genome.cyanoDigestion)));
-        }
-        // 被吃空的节点：环境层已标记死亡，这里把它们的组织放进当地残骸。
-        const std::vector<CyanoField::DeadNode> eaten = cyano_.takeDeadNodes();
-        for (const CyanoField::DeadNode& d : eaten) {
-            if (d.material > 0.0) nutrients_.addDebris(d.pos, d.material);
-            if (d.energy > 0.0) ledger_.dissipate("cyanoGrazeDeath", d.energy);
-        }
+        outcomes->reserve(frame_.alive.size());
     }
 
-    if (!reproParents.empty()) {
-        nuclei_.reserve(nuclei_.size() + reproParents.size());
-        for (std::size_t i : reproParents) {
-            // R2-A：繁殖必变异——coeff = cfg.colony.mutationCoefficient（默认 0.25），
-            // ranges = cfg.colony.genomeRanges；出生偏移耗 2 抽，wrap 用世界尺寸。
-            // RNG 消耗序：按 reproParents 下标序逐亲代 52 抽（mutate 50 + 偏移 2），
-            // 拒绝路径 0 抽（门槛已在收集闸检查过，唯一剩余拒绝是 maxNuclei 并发拥挤，
-            // 概率上可忽略——300 护栏下不发生）。
-            // 执行期复查护栏（采样与出生同帧时 aliveCount_ 会增长，302>300 实测竞态）。
+    for (std::size_t row = 0; row < frame_.alive.size(); ++row) {
+        const auto index = frame_.alive[row];
+        Nucleus& n = nuclei_[index];
+        if (outcomes) outcomes->push_back({n.id, n.energy});
+        if (decide) {
+            applyAction(n, frame_.observations[row], frame_.actions[row]);
+        } else if (cfg_.simultaneousDecisions) {
+            const auto& obs = frame_.observations[row];
+            applyAction(n, obs, chooseAction(n, obs));
+        } else {
+            // 旧存档的感知和行动交错消耗随机数。
+            const auto obs = observe(n, rng_);
+            applyAction(n, obs, chooseAction(n, obs));
+        }
+        if (n.alive) requestGraze(n, row);
+        else { --aliveCount_; ++deathCount_; }
+        if (n.digestCooldown > 0) --n.digestCooldown;
+        // 先记录繁殖资格，再统一分配同一帧的食物。
+        if (n.alive && n.energy > n.genome.energyThreshold && aliveCount_ < cfg_.colony.maxNuclei)
+            frame_.parents.push_back(index);
+    }
+
+    settleGrazing(outcomes);
+    reproduceAndDetach();
+    ballWorldStep();
+    ballOwnership();
+
+    // 出生会追加新核。压缩死亡记录前，按行动时的行号写回结算。
+    if (outcomes) {
+        for (std::size_t row = 0; row < frame_.alive.size(); ++row) {
+            const auto& n = nuclei_[frame_.alive[row]];
+            auto& outcome = (*outcomes)[row];
+            outcome.alive = n.alive;
+            outcome.energyAfter = n.alive ? n.energy : 0.0;
+        }
+    }
+    const std::size_t deadCount = nuclei_.size() - aliveCount_;
+    if (deadCount > 2 * aliveCount_) {
+        nuclei_.erase(std::remove_if(nuclei_.begin(), nuclei_.end(),
+                                     [](const Nucleus& dead) { return !dead.alive; }),
+                      nuclei_.end());
+    }
+    settleFreeBalls();
+    advanceEnvironment();
+    ++tick_;
+    if (auditEnabled_) {
+        const double tol = 1e-9 * std::max(1.0, ledger_.totalInjected());
+        auditOk_ = auditOk_ && ledger_.audit(tol, totalEnergy());
+    }
+    return true;
+}
+
+bool Simulation::prepareDecisions(const DecideBatch* decide) {
+    // 移动后也能用同一张表，节点位置和库存直到统一分配才会变化。
+    const auto& food = cyano_.nodes();
+    frame_.food.reset(cfg_.world.width, cfg_.world.height, bp_.cyanoPredationRadius, food.size());
+    for (std::size_t i = 0; i < food.size(); ++i) frame_.food.add(i, food[i].pos);
+
+    frame_.alive.clear();
+    frame_.alive.reserve(aliveCount_);
+    for (std::size_t i = 0; i < nuclei_.size(); ++i) {
+        if (nuclei_[i].alive) frame_.alive.push_back(i);
+    }
+    if (!cfg_.simultaneousDecisions && !decide) return true;
+
+    // 只有整批动作被接受，才推进随机流。
+    auto sensingRng = rng_;
+    auto& observations = frame_.observations;
+    observations.clear();
+    observations.reserve(frame_.alive.size());
+    for (auto index : frame_.alive) observations.push_back(observe(nuclei_[index], sensingRng));
+    if (decide) {
+        frame_.actions.clear();
+        if (!(*decide)(tick_, observations, frame_.actions) ||
+            frame_.actions.size() != observations.size()) return false;
+    }
+    rng_ = sensingRng;
+    return true;
+}
+
+void Simulation::applyAction(Nucleus& n, const AgentObservation& observation, const ActionVector& act) {
+    Vec2 socialAcc{};
+    AgentBehavior::socialAccelerations(n, env_, nuclei_, act, socialAcc);
+    const auto& targets = observation.targets;
+    const int slot = act.forceSlot;
+    if (slot >= 0 && slot < kMaxForceTargets && slot < targets.count) {
+        for (Ball& ball : freeBalls_) {
+            if (ball.id != targets.items[slot].id) continue;
+            const double distance = env_.torusDistance(n.pos, ball.pos);
+            AgentBehavior::applyNamedForce(n, ball, act, targets, slot, distance, ledger_, bp_);
+            break;
+        }
+    }
+    AgentBehavior::apply(n, act, env_, ledger_, 1.0, bp_, rng_, &terrain_,
+                         observation.sensors[16], socialAcc);
+}
+
+void Simulation::requestGraze(Nucleus& n, std::size_t row) {
+    if (!(n.genome.cyanoPreference > 0.0) || (!cfg_.sporeEcology && n.digestCooldown != 0)) return;
+    // 移动后选择最近的可食节点，等距时保持原容器顺序，半径边界不含在内。
+    const auto& food = cyano_.nodes();
+    EntityId preyId = 0;
+    double preyEdible = 0.0;
+    double preyEnergyDensity = 0.0;
+    bool preySpore = false;
+    const double preyR = bp_.cyanoPredationRadius;
+    const CyanoParams& cpar = cyano_.params();
+    double bestD2 = preyR * preyR;
+    std::size_t bestIndex = food.size();
+    frame_.food.nearby(n.pos, preyR, [&](std::size_t index) {
+        const CyanoNode& c = food[index];
+        const double edible = CyanoField::edibleOf(c, cpar);
+        if (!(edible > 0.0)) return;
+        const Vec2 dv = env_.torusDelta(n.pos, c.pos);
+        const double d2 = dv.x * dv.x + dv.y * dv.y;
+        if (d2 < bestD2 || (preyId != 0 && d2 == bestD2 && index < bestIndex)) {
+            bestD2 = d2;
+            bestIndex = index;
+            preyId = c.id;
+            preyEdible = edible;
+            preyEnergyDensity = c.energy / c.material;
+            preySpore = c.isSpore();
+        }
+    });
+    bool ready = preyId != 0;
+    if (cfg_.sporeEcology) {
+        if (ready && !preySpore && n.speed <= kAdultFeedingSpeed) {
+            if (n.feedingTarget != preyId) n.feedingTicks = 0;
+            n.feedingTarget = preyId;
+            if (n.feedingTicks < kAdultFeedingTicks) ++n.feedingTicks;
+            ready = n.feedingTicks >= kAdultFeedingTicks;
+        } else {
+            n.feedingTarget = 0;
+            n.feedingTicks = 0;
+            ready = ready && preySpore;
+        }
+    }
+    if (!ready || n.digestCooldown != 0) return;
+
+    const double proportionalBite = n.genome.cyanoPreference *
+                                    cfg_.nucleus.grazeBiteFraction * preyEdible;
+    const double minBite = cfg_.sporeEcology ? 2.5 : 1.0;
+    const double want = preySpore ? preyEdible : (proportionalBite > 0.0
+        ? std::min(preyEdible, std::max(minBite, proportionalBite)) : 0.0);
+    const double efficiency = std::clamp(cpar.conversionRate * n.genome.cyanoDigestion, 0.0, 1.0);
+    if (!(efficiency > 0.0)) return;
+    double wantCapped = std::min(want, kGrazeAbilityPerTick);
+    const double absorbedPerMaterial = efficiency * preyEnergyDensity;
+    if (absorbedPerMaterial > 0.0)
+        wantCapped = std::min(wantCapped, AgentBehavior::availableEnergyStorage(n) / absorbedPerMaterial);
+    if (wantCapped > 0.0) frame_.requests.push_back({n.id, preyId, wantCapped, efficiency, row});
+}
+
+void Simulation::settleGrazing(std::vector<AgentOutcome>* outcomes) {
+    if (frame_.requests.empty()) return;
+    // 分配会按节点和核 ID 排序。保留请求行号就能直接定位原核及其结算行。
+    for (const auto& g : cyano_.grazeBatch(frame_.requests)) {
+        if (!(g.material > 0.0)) continue;
+        auto& eater = nuclei_[frame_.alive[g.row]];
+        const AgentBehavior::GrazeResult res = AgentBehavior::absorbGraze(
+            eater, g.material, g.energyTransferred, g.efficiency, ledger_);
+        if (outcomes) {
+            auto& outcome = (*outcomes)[g.row];
+            outcome.materialTaken += res.materialTaken;
+            outcome.energyAbsorbed += res.energyAbsorbed;
+        }
+        grazeTaken_ += res.materialTaken;
+        grazeAbsorbed_ += res.materialAbsorbed;
+        grazeRejected_ += res.materialRejected;
+        if (res.materialRejected > 0.0) {
+            nutrients_.addDebris(eater.pos, res.materialRejected);
+        }
+        eater.digestCooldown =
+            static_cast<int>(std::ceil(1.0 / (0.5 + eater.genome.cyanoDigestion)));
+    }
+    const std::vector<CyanoField::DeadNode> eaten = cyano_.takeDeadNodes();
+    for (const CyanoField::DeadNode& d : eaten) {
+        if (d.material > 0.0) nutrients_.addDebris(d.pos, d.material);
+        if (d.energy > 0.0) ledger_.dissipate("cyanoGrazeDeath", d.energy);
+    }
+}
+
+void Simulation::reproduceAndDetach() {
+    if (!frame_.parents.empty()) {
+        nuclei_.reserve(nuclei_.size() + frame_.parents.size());
+        for (std::size_t i : frame_.parents) {
             if (aliveCount_ >= cfg_.colony.maxNuclei) break;
             if (AgentBehavior::reproduce(nuclei_[i], nuclei_, ledger_, nextNucleusId_++, rng_,
                                          cfg_.colony.genomeRanges,
@@ -723,60 +541,28 @@ bool Simulation::advance(const DecideBatch* decide, std::vector<AgentOutcome>* o
             }
         }
     }
-    // ---- S19/S20：自由球结算（顺序固定，不消耗 RNG，确定性安全）----
-    // **必须在压缩尸体之前做**：死核的 detached_ 里可能还挂着本帧刚摘下的球，
-    // 一旦先 erase 掉死核，那些球的能量就永久消失且无处记账。
-    // 这正是 seed 123 tick 10954 审计失败的真因：单帧凭空少了 183.91，
-    // 表现为"球总能量从 489.79 掉到 305.88 但 dissipated 没增加"。
-    // 先把 detached_ 全部转入 freeBalls_（能量原样、账面零操作），再允许压缩。
-    if (!nuclei_.empty()) {
-        for (Nucleus& n : nuclei_) {
-            if (!n.detached_.empty()) {
-                for (const Ball& b : n.detached_) freeBalls_.push_back(b);
-                n.detached_.clear();
-            }
-            // 规则 v2（P1）：死核的身体物质转入当地残骸。
-            // 死核会在下方被压缩，物质必须在这里搬出来，否则跟着尸体一起消失。
-            // 注意这是**物质**：它不改变任何能量账，只改变物质的分布（A7）。
-            if (!n.alive && n.remains_.debris > 0.0) {
-                nutrients_.addDebris(n.remains_.pos, n.remains_.debris);
-                lastDeadMaterial_ += n.remains_.debris;
-                n.remains_ = Remains{};
-            }
+    // 死核脱离的球仍有能量，必须先转移再移除死核。
+    for (Nucleus& n : nuclei_) {
+        if (!n.detached_.empty()) {
+            for (const Ball& b : n.detached_) freeBalls_.push_back(b);
+            n.detached_.clear();
+        }
+        if (!n.alive && n.remains_.debris > 0.0) {
+            nutrients_.addDebris(n.remains_.pos, n.remains_.debris);
+            lastDeadMaterial_ += n.remains_.debris;
+            n.remains_ = Remains{};
         }
     }
-    // ---- R7-B：球世界积分 + 归属结算（v2.3.1 力学接线）----
-    // 位置：核循环（apply/捕食/繁殖）全部完成、压缩尸体之前——球看到本帧最终
-    // 的核位置/能量，无"谁先动谁占便宜"的帧内顺序差；自由球旧结算 pass 在其后，
-    // 只处理它既有的事务（r7Lane=false 的漂移/拾取路径），不重复积分 R7 车道球。
-    ballWorldStep();
-    ballOwnership();
-    // P1 压缩尸体：死核数量 > 2×存活数量时清理一次。reproParents 下标只在单个
-    // step 内使用，tick 之间压缩安全；只删 !alive 尸体，不消耗 RNG、不改固定
-    // 迭代顺序（确定性红线）。aliveCount_ 不变（只删死核）。
-    // 位置在 detached_ 回收之后：此时死核已不再持有任何待转移的球。
-    const std::size_t deadCount = nuclei_.size() - aliveCount_;
-    if (deadCount > 2 * aliveCount_) {
-        nuclei_.erase(std::remove_if(nuclei_.begin(), nuclei_.end(),
-                                     [](const Nucleus& dead) { return !dead.alive; }),
-                      nuclei_.end());
-    }
+}
+
+void Simulation::settleFreeBalls() {
     for (Ball& fb : freeBalls_) {
-        // R7-B：世界积分车道球的位置/速度已由 ballWorldStep 权威推进（v2.3.1 力学
-        // 自带 ball_damping），这里旧漂移积分若再推进会双重积分且阻尼口径冲突；
-        // 能量衰减（R8-P1 反能量坟场）两条车道同一语义，不可跳过。
         if (!fb.r7Lane) {
             fb.pos = env_.wrap(Vec2{fb.pos.x + fb.vel.x * 1.0, fb.pos.y + fb.vel.y * 1.0});
             fb.vel.x *= 0.99;
             fb.vel.y *= 0.99;
         }
-        // 【红队 R8-P1 修正 2026-10-31】自由球必须缓慢散热（GOAL §2.6：
-        // "自由球随时间衰减，这才是真正的掉落损失"）。
-        // 旧问题：cyano 源球 vel={0,0}，这里只积分位置不衰减，而 ballDrift
-        // 只作用于核名下的 balls —— 于是自由球池成了**永不衰减的能量坟场**：
-        // 实测终局 84.2%（30720/36506）能量锁死在 1024 颗永不回收的球里。
-        // 修法：每帧按 E*k 耗散（走账本），与核的 ballDrift 同一语义。
-        constexpr double kFreeDriftK = 0.0002; // 慢衰减，与核 ballDrift 同量级
+        constexpr double kFreeDriftK = 0.0002;
         if (fb.energy > 0.0) {
             const double take = fb.energy * kFreeDriftK;
             fb.energy -= take;
@@ -793,54 +579,28 @@ bool Simulation::advance(const DecideBatch* decide, std::vector<AgentOutcome>* o
                 if (AgentBehavior::adoptBall(n, fb, d, bp_)) {
                     freeBalls_.erase(freeBalls_.begin() + static_cast<std::ptrdiff_t>(k));
                 } else {
-                    // R2-A：旧的"随机推球"接线已删除。推球 = 决策层点名施力
-                    //（applyNamedForce，forceSlot 意图），系统侧不再有任何自动施力。
                     ++k;
                 }
             }
         }
     }
-    // ---- 规则 v2（P1）：死亡残骸已在上面直接放进养分场 ----
-    // 旧版这里是"尸体营养包 → 最近的蓝细菌节点"的能量搬运，并且对找不到
-    // 分解者的部分全额耗散。规则 v2 不再有这条通道：
-    //   · 死亡的产物是**物质**（残骸），放进死亡位置的区域，按局部分解变成
-    //     可吸收养分——没有任何一步要把能量塞给生产者；
-    //   · 因此"一具尸体替代阳光"在结构上不可能（A7/A8）。
-    // 残骸→养分的分解在下面的养分场推进里做（decompose），与模拟时间同步。
+}
+
+void Simulation::advanceEnvironment() {
     env_.tick();
-    // ---- S22 接线：蓝细菌推进（先于 env_.tick() 调用者感知，顺序固定，影响 rng 流）----
-    // R1-B：阳光模型参数化（SunConfig）。sunLevel = base - gradient*(y/H)
-    // + amplitude*sin(2*pi*tick/period) + noise，噪声用确定性整数哈希
-    //（sunHash01：splitmix64 finalizer，零 rng 消耗——随机源声明见本文件顶部）。
-    // 计算式唯一权威实现在匿名命名空间 sunLevelAt()；默认参数（amp=0.5、
-    // period=628、无梯度、无噪声）下曲线与旧硬编码 0.5 + 0.5*sin(tick*0.01)
-    // 同形（同基线/同幅值/同量级周期），太阳相位不改变生态量级。
-    // 取"世界最暗点"（y=H）光照驱动全局 step：节点级光照由垂直梯度在前端
-    // 呈现（R1-B：梯度不改变第一营养级的全局收支口径，只改视觉分布）。
     const double sunLevel = sunLevelAt(effectiveSun(), tick_, cfg_.world.height,
                                        cfg_.world.height);
-    const double cyanoBefore = cyano_.totalEnergy();
-    // 规则 v2：把养分场传进环境层——新组织必须有养分才能形成（A8）。
+    const double cyanoBefore = auditEnabled_ ? cyano_.totalEnergy() : 0.0;
     const CyanoStepReport rep =
         cyano_.step(sunLevel, cfg_.world.width, cfg_.world.height, rng_, &nutrients_);
     if (rep.photosynthesisGain > 0.0) ledger_.injectPrimary(kCyanoPoolId, rep.photosynthesisGain);
     if (rep.metabolismLoss > 0.0) ledger_.dissipate("cyanoMetabolism", rep.metabolismLoss);
     if (rep.capacityLoss > 0.0) ledger_.dissipate("cyanoCapacity", rep.capacityLoss);
     if (rep.reproductionLoss > 0.0) ledger_.dissipate("cyanoReproduction", rep.reproductionLoss);
-    // 规则 v2：形成新组织花的能量——它没有凭空消失，而是变成了物质，所以
-    // 从能量账上看确实是耗散（能量不再以可用形式存在）。这条单独记账，
-    // 便于回答"为什么总能量比上一帧少了"。
     if (rep.growthEnergySpent > 0.0) {
         ledger_.dissipate("cyanoGrowth", rep.growthEnergySpent);
     }
-    // 规则 v2：饿死的节点留下的组织 → 当地残骸（A6 的另一条路径：
-    // 不是被吃掉，而是自己耗尽了可用能量）。
     if (rep.deadMaterial > 0.0) {
-        // deadMaterial 是总量，按存活节点位置逐一放到残骸里更准确，但
-        // CyanoField 没暴露逐节点死亡位置（饿死发生在它内部）。这里用
-        // "本帧饿死节点的组织总量" 均摊到它们死亡前所在的区域不可行，
-        // 因此改为：CyanoField::step 内部把饿死节点的残骸位置记录到
-        // pendingDeath_，由 takeDeadNodes() 统一取出（下面那段）。
         lastDeadMaterial_ += rep.deadMaterial;
     }
     {
@@ -849,15 +609,12 @@ bool Simulation::advance(const DecideBatch* decide, std::vector<AgentOutcome>* o
             if (d.material > 0.0) nutrients_.addDebris(d.pos, d.material);
         }
     }
-    // ---- 规则 v2（P1）：残骸 → 可吸收养分的局部分解 ----
-    // 一个随模拟时间推进的局部过程，不需要独立分解者物种。
-    // 残骸只会变成养分，不会变成能量——所以它替代不了阳光（A7/A8）。
     if (cfg_.cyanoTuning.decomposeRate > 0.0) {
         nutrients_.decompose(cfg_.cyanoTuning.decomposeRate);
     }
     nutrients_.diffuse(cfg_.scenario.nutrientDiffusion);
-    // S22：自由球回收（见 kFreeBallCap 注释）。
-    if (freeBalls_.size() >= kFreeBallCap) { // >=：稳态下 > 永不触发（红队 R8 P1）
+    // 仅回收旧档中超过上限的蓝细菌源自由球。
+    if (freeBalls_.size() > kFreeBallCap) {
         std::size_t excess = freeBalls_.size() - kFreeBallCap;
         double expired = 0.0;
         std::vector<Ball> kept;
@@ -873,35 +630,17 @@ bool Simulation::advance(const DecideBatch* decide, std::vector<AgentOutcome>* o
         freeBalls_.swap(kept);
         if (expired > 0.0) ledger_.dissipate("cyanoBallExpire", expired);
     }
-    // 【红队 R8-P0 修正 2026-10-31】resid 通道**整体移除**。
-    //
-    // 旧逻辑：resid = Δcyano - (photo - metab - repro)，resid>0 回注 / <0 补耗散。
-    // 它的设计前提是"report 口径与节点实测差存在固有残差"——但这其实是在说
-    // report 数字不可信。实测证明残差不是"固有"，而是旧接线自己的幻影注入
-    //（对 ballEnergyTotal 多 inject 了一份）造成的：删掉幻影注入后 resid 应恒为 0。
-    //
-    // 为什么必须删而不是留：审计的价值在于**暴露错误**。一个每帧自动把账凑平的
-    // 通道，会让任何记账错误（现有或将来的）都变成"审计 ok"，恒等式沦为摆设。
-    // 现在的正确约束：cyanoDelta 必须恰好等于 photo - metab - repro（产球能量
-    // 两侧相消）。若不相等，说明 CyanoField::step 或本接线有 bug——**让它审计失败**，
-    // 而不是悄悄补平。保留 cyanoDelta 计算并在超限时置 auditOk_=false（R9-P2 落实）：
-    // CyanoField::step 内部守恒若出 bug（如 linkTransfer 记账错位），在这里当场失败，
-    // 而不是等全局 audit 间接暴露。
-    // 运行时审计默认关闭：账目写对自然守恒，逐帧全量核对是纯开销。
-    // 需要验证时 setAuditEnabled(true)（单元测试 / --audit），失败仍在 auditOk_ 暴露。
+
+    // 审计不补账。任何未解释的能量或组织差额都应暴露给实验端。
     if (auditEnabled_) {
         const double cyanoDelta = cyano_.totalEnergy() - cyanoBefore;
         const double accounted = rep.photosynthesisGain - rep.metabolismLoss
                                - rep.reproductionLoss - rep.growthEnergySpent - rep.capacityLoss;
-        // 防御：若残差超出浮点噪声量级（远大于 1e-6），这是真 bug，必须让它被看见。
         if (std::fabs(cyanoDelta - accounted) > 1e-6 * std::max(1.0, std::fabs(cyanoBefore))) {
             auditOk_ = false;
         }
     }
 
-    // ---- 规则 v2（P1）：摄食流水闭合（取代旧 carrion 流水的角色）----
-    // 取走量必须恰好等于"吸收进身体" + "未同化回到环境"两部分之和。
-    // 不平衡意味着有物质在账外消失或凭空出现——当场审计失败，绝不静默补平。
     if (auditEnabled_ &&
         std::fabs(grazeTaken_ - (grazeAbsorbed_ + grazeRejected_)) >
             1e-12 * std::max(1.0, std::fabs(grazeTaken_))) {
@@ -910,24 +649,7 @@ bool Simulation::advance(const DecideBatch* decide, std::vector<AgentOutcome>* o
     grazeTaken_ = 0.0;
     grazeAbsorbed_ = 0.0;
     grazeRejected_ = 0.0;
-
-    if (outcomes) {
-        for (const Nucleus& n : nuclei_) {
-            const auto index = outcomeIndex.find(n.id);
-            if (index == outcomeIndex.end()) continue;
-            auto& outcome = (*outcomes)[index->second];
-            outcome.alive = n.alive;
-            outcome.energyAfter = n.alive ? n.energy : 0.0;
-        }
-    }
-    ++tick_;
-    if (auditEnabled_) {
-        const double tol = 1e-9 * std::max(1.0, ledger_.totalInjected());
-        auditOk_ = auditOk_ && ledger_.audit(tol, totalEnergy());
-    }
-    return true;
 }
-
 
 // ==================== R7-B：球世界积分（本卡实现） ====================
 // 参考旧版 v2.3.1 World::updateBallDynamics（World.cpp:274-393），公式照抄：
@@ -1298,17 +1020,24 @@ void Simulation::applyConfig(const SimConfig& next) {
     merged.cyanoMaxNodes = cfg_.cyanoMaxNodes;
     cfg_ = merged;
 
-    // ---- BehaviorParams 同步（既有字段；行为层下一帧 apply 即消费）----
-    // 行为层是唯一写点的实体字段不在本函数范围；bp_ 是组合根参数（非实体状态），
-    // 同步它是配置流，不是实体写。
+    syncTuning();
+}
+
+// Both startup and live edits use the same parameter mapping. Reconfiguring
+// producers must preserve the population, pending ledger entries and RNG.
+void Simulation::syncTuning() {
     bp_.respirationBase = cfg_.nucleus.respirationBase;
     bp_.locomotionCost = cfg_.nucleus.locomotionCost;
     bp_.cyanoPredationRadius = cfg_.nucleus.cyanoPredationRadius;
     bp_.speedCostExponent = cfg_.nucleus.speedCostExponent; // R11-P1-3 接线镜像
     bp_.damping = cfg_.nucleus.damping;
     bp_.reproductionCostRatio = cfg_.nucleus.reproductionCostRatio;
+    bp_.organBalance = cfg_.sporeEcology;
+    if (bp_.organBalance) {
+        bp_.nativeCap = 125.0;
+        bp_.moveK = 6.0;
+    }
 
-    // ---- R7-B：BallTuning -> BallFieldParams 同步（与构造期同一份字段清单）----
     ballField_.damping = cfg_.ball.damping;
     ballField_.radialK = cfg_.ball.radialK;
     ballField_.tangentialK = cfg_.ball.tangentialK;
@@ -1325,53 +1054,40 @@ void Simulation::applyConfig(const SimConfig& next) {
     ballField_.detachRadius = cfg_.ball.detachRadius;
     ballField_.lossCost = cfg_.ball.lossCost;
 
-    // ---- CyanoParams 白盒镜像同步（core/CyanoTuning -> environment/CyanoParams）----
-    // 字段契约见 Config.h CyanoTuning 注释：两边同名同义，漏字段会被此处
-    // 逐字段赋值的编译/审查暴露。CyanoField 无参数 setter，白盒写入是任务卡
-    // 指定的通道（"看看 CyanoField 有没有 setParams，没有就在你的路径内加"）。
-    // 就地改写 params_ 成员（const_cast 合法性：cyano_ 本身是非 const 成员对象，
-    // 只是 params() 访问器返回 const 引用——通过 const_cast 写回非 const 对象的
-    // 非 const 成员是良定义行为）。**绝不重建 CyanoField**：nodes_/links_/nextId_/
-    // frameCount_ 都是 CyanoField 成员，整体赋值会清空整个蓝细菌场（能量凭空
-    // 消失直接击穿审计恒等式）。下一帧 cyano_.step() 即按新参数结算。
-    {
-        const CyanoTuning& t = cfg_.cyanoTuning;
-        CyanoParams& p = const_cast<CyanoParams&>(cyano_.params());
-        p.photosynthesisRate = t.photosynthesisRate;
-        p.lightHalfSaturation = t.lightHalfSaturation;
-        p.metabolismRate = t.metabolismRate;
-        p.energyCap = t.energyCap;
-        p.reproductionCost = t.reproductionCost;
-        p.reproductionProbability = t.reproductionProbability;
-        p.reproductionOffset = t.reproductionOffset;
-        p.minSeparation = t.minSeparation;
-        p.linkRadius = t.linkRadius;
-        p.linkMaxNeighbors = t.linkMaxNeighbors;
-        p.linkTransferRate = t.linkTransferRate;
-        p.linkDeadband = t.linkDeadband;
-        p.linkCheckInterval = t.linkCheckInterval;
-        p.conversionRate = t.conversionRate;
-        p.hueJitterSigma = t.hueJitterSigma;
-        // R7-C：聚落播种形状镜像。注意 seed() 只在构造期调用，热改这两个值
-        // 不重撒已有节点——落点存在是为了镜像完整性（未来事件播种/重播种
-        // 消费时不再漏镜像），与 nodeSeedCount 的"构造期参数"注释同口径。
-        p.cyanoColonies = t.cyanoColonies;
-        p.clusterSpread = t.clusterSpread;
-        // R3-A：自遮光三参数镜像（漏掉会被热调控冲回默认值——"自遮光不生效"
-        // 的伪装 bug，见卡面预警）。
-        p.shadeK = t.shadeK;
-        p.shadeRadius = t.shadeRadius;
-        p.shadeSigma = t.shadeSigma;
-        // 规则 v2：组织/养分参数热改同步（同一份白盒镜像清单）。
-        p.minStructure = t.minStructure;
-        p.maxMaterial = t.maxMaterial;
-        p.initialMaterial = t.initialMaterial;
-        p.seedEnergy = cfg_.runtime.cyanoInitialEnergy;
-        p.growthPerTick = t.growthPerTick;
-        p.nutrientPerMaterial = t.nutrientPerMaterial;
-        p.growthEnergyCost = t.growthEnergyCost;
-        p.assimilation = t.assimilation;
-    }
+    const auto& t = cfg_.cyanoTuning;
+    CyanoParams p;
+    p.nodeSeedCount = cfg_.cyanoNodeCount;
+    p.maxNodes = cfg_.cyanoMaxNodes;
+    p.sporeMaturationTicks = cfg_.sporeEcology ? kSporeMaturationTicks : 0;
+    p.photosynthesisRate = t.photosynthesisRate;
+    p.lightHalfSaturation = t.lightHalfSaturation;
+    p.metabolismRate = t.metabolismRate;
+    p.energyCap = t.energyCap;
+    p.reproductionCost = t.reproductionCost;
+    p.reproductionProbability = t.reproductionProbability;
+    p.reproductionOffset = t.reproductionOffset;
+    p.minSeparation = t.minSeparation;
+    p.linkRadius = t.linkRadius;
+    p.linkMaxNeighbors = t.linkMaxNeighbors;
+    p.linkTransferRate = t.linkTransferRate;
+    p.linkDeadband = t.linkDeadband;
+    p.linkCheckInterval = t.linkCheckInterval;
+    p.conversionRate = t.conversionRate;
+    p.hueJitterSigma = t.hueJitterSigma;
+    p.cyanoColonies = t.cyanoColonies;
+    p.clusterSpread = t.clusterSpread;
+    p.shadeK = t.shadeK;
+    p.shadeRadius = t.shadeRadius;
+    p.shadeSigma = t.shadeSigma;
+    p.minStructure = t.minStructure;
+    p.maxMaterial = t.maxMaterial;
+    p.initialMaterial = t.initialMaterial;
+    p.seedEnergy = cfg_.runtime.cyanoInitialEnergy;
+    p.growthPerTick = t.growthPerTick;
+    p.nutrientPerMaterial = t.nutrientPerMaterial;
+    p.growthEnergyCost = t.growthEnergyCost;
+    p.assimilation = t.assimilation;
+    cyano_.setParams(p);
 }
 
 int Simulation::addCyanoNodes(int n) {

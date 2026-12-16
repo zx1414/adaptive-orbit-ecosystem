@@ -4,14 +4,22 @@
 
 在环面世界里观察蓝细菌光合生长、核觅食和繁殖，以及死亡组织如何经分解回到养分场。可以调节光照和代谢压力、触发寒冬或播种蓝细菌，也可以在同一场景里比较不同的决策策略。
 
-**当前版本 3.2.1 · Windows 10/11 x64 · MIT**
+**当前版本 3.3.0 · Windows 10/11 x64 · MIT**
+
+[下载游戏，双击即玩](https://github.com/zx1414/adaptive-orbit-ecosystem/releases/download/v3.3.0/agentsim-3.3.0-win64.exe) · [下载游戏和练习 ZIP](https://github.com/zx1414/adaptive-orbit-ecosystem/releases/download/v3.3.0/agentsim-3.3.0-win64.zip)
+
+## 从概率统计开始学训练网络
+
+ZIP 和源码里的 [渐进练习](learn/README.md) 从猜红球概率开始，逐步写到自己的训练循环和带隐藏层的网络。练习可以切换到骰子、开关、原作觅食记录，也能换成自己的小游戏。前 8 关只需要 Python 3.10+。
+
+在解压后的目录或源码根目录运行 `python learn --play` 先猜 5 次。打开 [第一关](learn/steps/01_rate.py)，填一个函数后运行 `python learn` 检查并继续。
 
 ## 开始游戏
 
-1. 从 GitHub 下载 [Windows 单文件版](https://github.com/zx1414/adaptive-orbit-ecosystem/releases/download/v3.2.1/agentsim-3.2.1-win64.exe)，双击打开。
+1. 下载上方的 Windows 单文件版，双击打开。玩游戏无需安装 Python。
 2. 选择场景、策略和材质包，点击「开始模拟」。默认地图为 1024×512，开局展示完整地图。
 
-单文件版在 `%LOCALAPPDATA%\agentsim\portable\3.2.1\` 准备游戏文件。应用数据目录无法写入时，使用 EXE 旁的 `.agentsim\3.2.1\`。游戏以独立 Edge 配置开窗，存档在游戏目录的 `saves/`。需要命令行、开发示例或独立的运行目录时，可下载 [Windows ZIP](https://github.com/zx1414/adaptive-orbit-ecosystem/releases/download/v3.2.1/agentsim-3.2.1-win64.zip)，全部解压后双击 `agentsimw.exe`。ZIP 版的 `saves/` 与启动器同目录。手动开服可运行 `agentsim.exe --serve 8080 --no-open`，并访问命令输出的地址。
+单文件版在 `%LOCALAPPDATA%\agentsim\portable\3.3.0\` 准备游戏文件。应用数据目录无法写入时，使用 EXE 旁的 `.agentsim\3.3.0\`。游戏以独立 Edge 配置开窗，存档在游戏目录的 `saves/`。需要命令行、开发示例或独立的运行目录时，可下载 [Windows ZIP](https://github.com/zx1414/adaptive-orbit-ecosystem/releases/download/v3.3.0/agentsim-3.3.0-win64.zip)，全部解压后双击 `agentsimw.exe`。ZIP 版的 `saves/` 与启动器同目录。手动开服可运行 `agentsim.exe --serve 8080 --no-open`，并访问命令输出的地址。
 
 迁移旧存档时，把整个 `saves/<存档名>/` 复制到新版的 `saves/`，再从「打开存档」选择它。
 

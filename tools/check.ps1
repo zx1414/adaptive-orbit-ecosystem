@@ -1,5 +1,5 @@
 ﻿# agentsim - tools/check.ps1 : guard + build + unit tests + double-run determinism.
-param([string]$BuildDirectory = 'build/gate')
+param([string]$BuildDirectory = 'build/gate', [string]$ResearchPython = '')
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -228,6 +228,13 @@ if (Test-Path $exe) {
     }
 } else {
     Report "live-param probes" $false "agentsim.exe missing"
+}
+
+if ($ResearchPython) {
+    & $ResearchPython -X utf8 tests/python/test_learning.py
+    Report "learning exercises" ($LASTEXITCODE -eq 0) "learning tests failed"
+    & $ResearchPython -X utf8 tests/python/test_research.py --exe $exe
+    Report "research environment" ($LASTEXITCODE -eq 0) "research tests failed"
 }
 
 if ($failed) { Write-Host "check FAILED"; exit 1 }

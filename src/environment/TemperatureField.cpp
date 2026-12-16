@@ -68,7 +68,11 @@ double TemperatureField::sample(Vec2 pos) const {
 double TemperatureField::preferred() const { return cfg_.preferred; }
 
 double TemperatureField::distortion(Vec2 pos) const {
-    return clamp01(std::fabs(sample(pos) - cfg_.preferred) * cfg_.distortionK);
+    return distortionFromSample(sample(pos));
+}
+
+double TemperatureField::distortionFromSample(double temperature) const {
+    return clamp01(std::fabs(temperature - cfg_.preferred) * cfg_.distortionK);
 }
 
 std::size_t TemperatureField::sourceCount() const { return sources_.size(); }

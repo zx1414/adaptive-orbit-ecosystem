@@ -86,7 +86,7 @@ SensorVector sense(const AgentEnvironment& env, Vec2 self, Vec2 vel, double spee
                    const NeighborInfo& nearest, double energyRatio,
                    const TargetList& targets,
                    const std::vector<ScoutSample>& scouts,
-                   const EdibleFn& edibleOf) {
+                   const EdibleFn& edibleOf, const TorusGrid* foodGrid) {
     SensorVector s{};
 
     const double w = env.config().world.width;
@@ -103,97 +103,57 @@ SensorVector sense(const AgentEnvironment& env, Vec2 self, Vec2 vel, double spee
     }
 
     // ---- [0..9] 蓝细菌特征（R1-B）：半径内存活节点，按最小环距升序取最近 3 个 ----
-    struct Cand {
-        Vec2 delta{};  // self -> 节点 的最小环距位移
-        double dist = 0.0;
+    struct Candidate {
+        Vec2 delta;
+        double dist;
+        std::size_t index;
     };
-    Cand cand[3];
+    Candidate cand[3]{};
     int candN = 0;
-    // 规则 v2（A3）：候选的入选条件与"这个节点还剩多少能吃"用同一份口径。
-    // 旧版只看 node.alive，于是核会一直盯着一片已经被吃到 minStructure 的节点
-    //（旧式的"15 单位不可食保底"让它永远活着且永远吃不动的效果）。
-    // 现在：edible <= 0 的节点**不是**候选，最近的不可食节点不会挡住旁边还能吃
-    // 的那一个。
-    //
-    // 规则 v2（A9）：侦察球把感知点搬到它自己所在的世界坐标——每个受控且
-    // 在控制距离内的球贡献一个采样点，用环面最短距离从该点取候选；核自身
-    // 的近身感知照旧（R 半径）。重复目标（核与球看到同一个节点）在这里合并：
-    // 按节点身份去重，取**对该核更近**的那一个采样（距离才是决策真正消费的量）。
-    // 侦察采样不消耗 rng（与尾部确定性通道同口径）。
-    struct Seen {
-        Vec2 delta{};   // self -> 节点 的最小环距位移（决策消费的量）
-        double dist = 0.0;
-        EntityId id = 0;
-        bool spore = false;
-    };
-    Seen seen[3];
-    int seenN = 0;
-    auto considerNode = [&](const CyanoNode& node) {
+    // Distance is measured from the nucleus even for a scout's discovery.
+    // Break ties by container index, matching the original linear scan.
+    auto consider = [&](std::size_t index, const ScoutSample* scout) {
+        const auto& node = cyanoNodes[index];
         if (!node.alive) return;
-        const double edibleNow = edibleOf ? edibleOf(node) : 1.0;
-        if (!(edibleNow > 0.0)) return;   // 已无可食组织：不是候选（A3）
-        const Vec2 dSelf = env.torusDelta(self, node.pos);
-        const double distSelf = length(dSelf);
-        // 可选性判定：核近身范围内，或任一侦察采样点读到它。
-        // 性能：单遍扫描每个节点至多算 (1 + scouts) 次环距，早退；侦察球表为空
-        // （无球 / 未接通）时与旧路径等价，零额外开销。
-        bool reachable = distSelf <= R;
-        if (!reachable) {
-            for (const ScoutSample& sp : scouts) {
-                if (sp.radius > 0.0 && env.torusDistance(sp.pos, node.pos) <= sp.radius) {
-                    reachable = true;
-                    break;
-                }
-            }
+        if (scout && env.torusDistance(scout->pos, node.pos) > scout->radius) return;
+        const Vec2 delta = env.torusDelta(self, node.pos);
+        const double dist = length(delta);
+        if (!scout && dist > R) return;
+        if (edibleOf && !(edibleOf(node) > 0.0)) return;
+        int pos = 0;
+        for (int i = 0; i < candN; ++i) {
+            if (cyanoNodes[cand[i].index].id == node.id) return;
+            if (cand[i].dist < dist || (cand[i].dist == dist && cand[i].index < index)) ++pos;
         }
-        if (!reachable) return;
-        // 去重：同一个节点只保留一个条目，取更近的读数（距离即决策输入）。
-        for (int i = 0; i < seenN; ++i) {
-            if (seen[i].id != node.id) continue;
-            if (distSelf < seen[i].dist) {
-                seen[i].delta = dSelf;
-                seen[i].dist = distSelf;
-            }
-            return;
-        }
-        if (seenN >= 3) {
-            // 已满：只有比最远者更近才替换。
-            if (!(distSelf < seen[2].dist)) return;
-            seen[2].delta = dSelf;
-            seen[2].dist = distSelf;
-            seen[2].id = node.id;
-            seen[2].spore = node.isSpore();
+        if (pos == 3) return;
+        if (candN < 3) ++candN;
+        for (int i = candN - 1; i > pos; --i) cand[i] = cand[i - 1];
+        cand[pos] = {delta, dist, index};
+    };
+    auto query = [&](Vec2 center, double radius, const ScoutSample* scout) {
+        if (foodGrid) {
+            foodGrid->nearby(center, radius, [&](std::size_t i) { consider(i, scout); });
         } else {
-            seen[seenN].delta = dSelf;
-            seen[seenN].dist = distSelf;
-            seen[seenN].id = node.id;
-            seen[seenN].spore = node.isSpore();
-            ++seenN;
-        }
-        // 插入排序维持升序（候选数 <= 3，常数极小）。
-        int pos2 = seenN - 1;
-        while (pos2 > 0 && seen[pos2].dist < seen[pos2 - 1].dist) {
-            const Seen tmp = seen[pos2];
-            seen[pos2] = seen[pos2 - 1];
-            seen[pos2 - 1] = tmp;
-            --pos2;
+            for (std::size_t i = 0; i < cyanoNodes.size(); ++i) consider(i, scout);
         }
     };
-    for (const CyanoNode& node : cyanoNodes) considerNode(node);
-    for (int i = 0; i < seenN && i < 3; ++i) {
-        cand[i].delta = seen[i].delta;
-        cand[i].dist = seen[i].dist;
-        s.foodIds[static_cast<std::size_t>(i)] = seen[i].id;
-        s.foodDistance[static_cast<std::size_t>(i)] = seen[i].dist;
-        s.foodIsSpore[static_cast<std::size_t>(i)] = seen[i].spore;
-        candN = i + 1;
+    query(self, R, nullptr);
+    for (const auto& scout : scouts) {
+        if (scout.radius > 0.0) query(scout.pos, scout.radius, &scout);
+    }
+    for (int i = 0; i < candN; ++i) {
+        const auto& node = cyanoNodes[cand[i].index];
+        s.foodIds[i] = node.id;
+        s.foodDistance[i] = cand[i].dist;
+        s.foodIsSpore[i] = node.isSpore();
     }
 
     // 本帧读噪声幅度（S6 读通道）：speed=0 时 amp=0，随速度单调递增。
     // GOAL 温度接线：amp 乘以 (1 + kTempGain*d)，d = temp.distortion(self)（同 s[16]）。
     // d==0 或 speed==0（本底 amp 为 0）时严格保持原值：温度失真只放大既有噪声。
     double amp = 0.0;
-    const double d = temp.distortion(self);
+    const double temperature = temp.sample(self);
+    const double d = temp.distortionFromSample(temperature);
     if (rng != nullptr) {
         amp = readNoiseAmp(speed) * (1.0 + kTempGain * d);
     }
@@ -276,8 +236,8 @@ SensorVector sense(const AgentEnvironment& env, Vec2 self, Vec2 vel, double spee
     // 见头文件注释）。terrain==nullptr 时表达式与原实现逐位一致。
     s[16] = d;
     s[17] = (terrain != nullptr)
-                ? clamp01(temp.sample(self) + terrain->temperatureOffset(self))
-                : temp.sample(self);
+                ? clamp01(temperature + terrain->temperatureOffset(self))
+                : temperature;
 
     // ================= R2：社会/施力感知 s[18..23]（确定性尾部，无 rng 副作用） =================
     // 哨兵约定（决策层依赖，勿改）：
